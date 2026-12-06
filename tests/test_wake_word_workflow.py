@@ -758,14 +758,38 @@ def test_wake_active_check_is_cached_and_fails_closed(monkeypatch):
 
 def test_long_wake_word_calls_run_outside_the_receive_loop():
     """A blocking setup must not stall WebSocket frame draining (1011 fix)."""
-    source = _main_source()
-    assert "LONG_RUNNING_TOOLS" in source
-    block = source.split("async def _receive_audio")[1].split("async def _play_audio")[0]
-    assert "if fc.name in LONG_RUNNING_TOOLS:" in block
-    assert "_execute_tool_in_background(fc)" in block
-    background = source.split("async def _execute_tool_in_background")[1] \
-                       .split("async def _await_ready_for_tool")[0]
-    assert "send_tool_response" in background
+    tree = ast.parse(_main_source())
+    live = next(node for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "FridayLive")
+    methods = {node.name: node for node in live.body if isinstance(node, ast.AsyncFunctionDef)}
+    receive = methods["_receive_audio"]
+
+    assert any(
+        isinstance(node, ast.If)
+        and ast.unparse(node.test) == "fc.name in LONG_RUNNING_TOOLS"
+        and any(isinstance(stmt, ast.Expr) and ast.unparse(stmt.value) == "background.append(fc)"
+                for stmt in node.body)
+        for node in ast.walk(receive)
+    )
+    assert any(
+        isinstance(loop, ast.For)
+        and ast.unparse(loop.target) == "fc"
+        and ast.unparse(loop.iter) == "background"
+        and any(
+            isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "asyncio.create_task"
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Call)
+            and ast.unparse(call.args[0].func) == "self._execute_tool_in_background"
+            and [ast.unparse(arg) for arg in call.args[0].args]
+            == ["fc", "self.session", "self._session_generation"]
+            and not call.args[0].keywords
+            for call in ast.walk(loop)
+        )
+        for loop in ast.walk(receive)
+    )
+    assert any(isinstance(node, ast.Call) and ast.unparse(node.func) == "session.send_tool_response"
+               for node in ast.walk(methods["_execute_tool_in_background"]))
 
 
 def test_background_tool_returns_response_after_the_loop_keeps_running():
@@ -1243,20 +1267,22 @@ def test_receive_audio_schedules_long_running_wake_word_as_asyncio_task():
 
     tool_started = asyncio.Event()
     release_tool = asyncio.Event()
-    sent_responses = []
-    observed_tasks = []
+    tool_invocations = []
+    background_calls = []
 
-    def slow_wake_tool(_args):
+    def slow_wake_tool(args):
+        tool_invocations.append(args)
         return "wake setup finished"
 
     live._tool_handlers["wake_word"] = (slow_wake_tool, 1500)
 
     orig_bg = live._execute_tool_in_background
 
-    async def tracked_bg(fc):
+    async def tracked_bg(fc, session, session_generation):
+        background_calls.append((asyncio.current_task(), fc, session, session_generation))
         tool_started.set()
         await release_tool.wait()
-        return await orig_bg(fc)
+        return await orig_bg(fc, session, session_generation)
 
     live._execute_tool_in_background = tracked_bg
 
@@ -1281,34 +1307,61 @@ def test_receive_audio_schedules_long_running_wake_word_as_asyncio_task():
     )
 
     class FakeSession:
+        def __init__(self):
+            self.sent_responses = []
+
         def receive(self):
             async def _gen():
                 yield tool_msg
                 await tool_started.wait()
-                observed_tasks.extend(list(live._background_tasks))
+                [(task, call, session, generation)] = background_calls
+                assert isinstance(task, asyncio.Task)
+                assert task is not asyncio.current_task()
+                assert live._background_tasks == {task}
+                assert live._pending_background_tools == {fc.id: task}
+                assert call is fc
+                assert session is self
+                assert generation == session_generation
+
                 yield follow_up_msg
+                assert live._turn_complete
+                assert not task.done()
+                assert not self.sent_responses
+                assert not tool_invocations
+
+                # Model a provider redelivery while the original call is pending.
+                yield tool_msg
+                assert live._background_tasks == {task}
                 release_tool.set()
                 raise asyncio.CancelledError()
             return _gen()
 
         async def send_tool_response(self, function_responses):
-            sent_responses.append(function_responses[0].response["result"])
+            self.sent_responses.extend(function_responses)
+
+    session_generation = 7
+    session = FakeSession()
 
     async def scenario():
-        live.session = FakeSession()
+        live.session = session
+        live._session_generation = session_generation
         live._send_lock = asyncio.Lock()
         live._ready = True
         with pytest.raises(asyncio.CancelledError):
-            await live._receive_audio()
-        if live._background_tasks:
-            await asyncio.gather(*list(live._background_tasks))
+            async with asyncio.timeout(5):
+                await live._receive_audio()
+        [(task, _, _, _)] = background_calls
+        await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(scenario())
 
-    assert len(observed_tasks) == 1
-    assert isinstance(observed_tasks[0], asyncio.Task)
-    assert sent_responses == ["wake setup finished"]
-    assert len(live._background_tasks) == 0
+    assert tool_invocations == [fc.args]
+    [response] = session.sent_responses
+    assert (response.id, response.name, response.response["result"]) == (
+        fc.id, fc.name, "wake setup finished",
+    )
+    assert not live._background_tasks
+    assert not live._pending_background_tools
 
 
 
