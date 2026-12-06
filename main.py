@@ -5,7 +5,9 @@ import threading
 import json
 import sys
 import re
+import random
 import time
+from collections import OrderedDict
 import traceback
 from pathlib import Path
 
@@ -301,16 +303,15 @@ def _update_memory_async(user_text: str, assistant_text: str) -> None:
     _last_memory_input = user_text
 
     try:
-        api_key = _get_api_key()
-        if not should_extract_memory(user_text, assistant_text, api_key):
+        if not should_extract_memory(user_text, assistant_text):
             return
-        data = extract_memory(user_text, assistant_text, api_key)
+        data = extract_memory(user_text, assistant_text)
         if data:
             update_memory(data)
             print(f"[Memory] ✅ {list(data.keys())}")
     except Exception as e:
-        if "429" not in str(e):
-            print(f"[Memory] ⚠️ {e}")
+        from api_keys import safe_error_message
+        print(f"[Memory] ⚠️ {safe_error_message(e)}")
     finally:
         with _memory_lock:
             _memory_running = False
@@ -1566,6 +1567,11 @@ class FridayLive:
     def __init__(self, ui: FridayUI, enable_bluetooth: bool = False):
         self.ui             = ui
         self.session        = None
+        self._session_generation = 0
+        # Retain a bounded best-effort set of recent provider call IDs across
+        # fresh Live sessions. Reused IDs are conservatively suppressed rather
+        # than risking replay of a side-effecting tool.
+        self._seen_tool_call_ids = OrderedDict()
         self.audio_in_queue = None
         self.out_queue      = None
         self._loop          = None
@@ -2452,7 +2458,10 @@ class FridayLive:
             input_audio_transcription={},
             system_instruction="\n".join(parts),
             tools=[{"function_declarations": TOOL_DECLARATIONS}],
-            session_resumption=types.SessionResumptionConfig(),
+            # FRIDAY does not retain/bind server resumption handles to a
+            # project/key or outstanding tool calls. A reconnect is therefore
+            # a fresh session; this avoids cross-project resume and tool replay.
+            session_resumption=None,
             context_window_compression=types.ContextWindowCompressionConfig(
                 sliding_window=types.SlidingWindow()
             ),
@@ -2897,6 +2906,19 @@ class FridayLive:
                         fn_responses = []
                         background = []
                         for fc in response.tool_call.function_calls:
+                            call_id = getattr(fc, "id", None)
+                            prior_generation = (
+                                self._seen_tool_call_ids.get(call_id)
+                                if isinstance(call_id, str) else None
+                            )
+                            if not self._claim_live_tool_call(fc):
+                                print(f"[FRIDAY] ⏭ duplicate Live tool call suppressed: {fc.name}")
+                                duplicate_response = self._duplicate_live_tool_response(
+                                    fc, prior_generation,
+                                )
+                                if duplicate_response is not None:
+                                    fn_responses.append(duplicate_response)
+                                continue
                             print(f"[FRIDAY] 📞 {fc.name}")
                             if fc.name in LONG_RUNNING_TOOLS:
                                 background.append(fc)
@@ -2908,40 +2930,93 @@ class FridayLive:
                             )
                         for fc in background:
                             task = asyncio.create_task(
-                                self._execute_tool_in_background(fc)
+                                self._execute_tool_in_background(
+                                    fc, self.session, self._session_generation,
+                                )
                             )
                             self._background_tasks.add(task)
                             task.add_done_callback(self._background_tasks.discard)
                         # ── Boş turn YOK — bu "Anladım." sorununu yaratıyordu ──
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            print(f"[FRIDAY] ❌ Recv: {e}")
-            traceback.print_exc()
+            from api_keys import safe_error_message
+            print(f"[FRIDAY] ❌ Recv: {safe_error_message(e)}")
             raise
 
-    async def _execute_tool_in_background(self, fc) -> None:
-        """Run a long tool (wake-word setup) without blocking the receive loop.
+    def _claim_live_tool_call(self, fc) -> bool:
+        """Claim one provider call ID before any tool side effect is dispatched.
 
-        Awaiting a ~20-60 s blocking tool inside ``_receive_audio`` starves the
-        WebSocket frame pump, so the server's keepalive ping goes unanswered and
-        the Live session dies with ``1011 keepalive ping timeout``. This runs the
-        same dispatch in its own task and sends the tool response when it lands,
-        ignoring the result if the session closed meanwhile.
+        Retaining a bounded set across reconnects avoids replaying an in-flight
+        or completed tool when an ID is repeated, without retaining args or
+        other user data. Because ID reuse across fresh sessions is not verified,
+        a matching ID is conservatively suppressed even if it may be legitimate.
+        Calls without an ID cannot be deduplicated and currently fail open.
         """
-        await self._await_ready_for_tool()
+        call_id = getattr(fc, "id", None)
+        if not isinstance(call_id, str) or not call_id:
+            return True
+        if call_id in self._seen_tool_call_ids:
+            self._seen_tool_call_ids.move_to_end(call_id)
+            return False
+        self._seen_tool_call_ids[call_id] = self._session_generation
+        if len(self._seen_tool_call_ids) > 512:
+            self._seen_tool_call_ids.popitem(last=False)
+        return True
+
+    def _duplicate_live_tool_response(self, fc, prior_generation):
+        """Acknowledge a duplicate from an older session without re-running it."""
+        if (prior_generation is None or prior_generation == self._session_generation
+                or types is None):
+            return None
+        return types.FunctionResponse(
+            id=fc.id,
+            name=fc.name,
+            response={
+                "result": (
+                    "Duplicate call suppressed; the original may have completed or may still "
+                    "be running, and was not replayed."
+                )
+            },
+        )
+
+    async def _execute_tool_in_background(
+        self,
+        fc,
+        session=None,
+        session_generation=None,
+    ) -> None:
+        """Run a long tool without blocking receive; never cross session epochs.
+
+        If the original session ends before dispatch starts, discard the pending
+        request. If it ends while a side-effecting tool is running, allow that
+        one execution to finish but never send its result into a replacement
+        session or automatically replay the action.
+        """
+        session = self.session if session is None else session
+        generation = self._session_generation if session_generation is None else session_generation
+        send_lock = self._send_lock
+        if (session is None or send_lock is None or not self._ready
+                or self.session is not session or generation != self._session_generation):
+            print(f"[FRIDAY] ⏭ {fc.name} discarded for an obsolete session")
+            return
         try:
             fr = await self._execute_tool(fc)
-            session = self.session
-            send_lock = self._send_lock
-            if session is None or send_lock is None or not self._ready:
-                print(f"[FRIDAY] ⏭ {fc.name} finished after the session closed")
+            if (self.session is not session or self._session_generation != generation
+                    or not self._ready):
+                print(f"[FRIDAY] ⏭ {fc.name} finished after its session closed")
                 return
             async with send_lock:
+                if (self.session is not session or self._session_generation != generation
+                        or not self._ready):
+                    return
                 await session.send_tool_response(function_responses=[fr])
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[FRIDAY] ⚠️ Background tool {fc.name} failed: {exc}")
+            from api_keys import safe_error_message
+            print(f"[FRIDAY] ⚠️ Background tool {fc.name} failed: {safe_error_message(exc)}")
 
     async def _await_ready_for_tool(self, timeout: float = None) -> None:
         """Wait for a reconnect to deliver a usable session before dispatching."""
@@ -3039,33 +3114,47 @@ class FridayLive:
 
     async def run(self):
         self._loop = asyncio.get_running_loop()
+        backoff = 3.0
 
-        client = None
-        backoff = 3
         while True:
+            client = None
+            lease = None
+            failure = None
+            connected_at = None
+            stop_after_failure = False
+            key_manager = None
             try:
-                # First connection (and first reconnection after a cold start)
-                # arms the trained local listener before any mic is forwarded.
+                import api_keys as key_manager
+
+                # The sole reconnect loop always obtains a fresh, eligible
+                # credential and client; changing a configured key never
+                # mutates an already-authenticated Live socket.
                 self._maybe_autostart_wake_word()
-                if client is None:
-                    try:
-                        client = genai.Client(
-                            api_key=_get_api_key(),
-                            http_options={"api_version": "v1beta"}
-                        )
-                    except KeyError:
-                        msg = ("No Gemini API key configured. Open "
-                               "config/api_keys.json and add gemini_api_key.")
-                        log(msg, level="ERROR")
-                        self.ui.write_log(f"SYS: {msg}")
-                        self.ui.set_state("THINKING")
-                        self.ui.set_connecting(False)
-                        await asyncio.sleep(5)
-                        continue
-                    except Exception as ke:
-                        log(f"API client error: {ke}", level="ERROR")
-                        await asyncio.sleep(5)
-                        continue
+                try:
+                    lease = key_manager.acquire_key(model=LIVE_MODEL)
+                except KeyError:
+                    msg = ("No Gemini API key configured. Open "
+                           "config/api_keys.json and add gemini_api_key.")
+                    log(msg, level="ERROR")
+                    self.ui.write_log(f"SYS: {msg}")
+                    self.ui.set_state("THINKING")
+                    self.ui.set_connecting(False)
+                    await asyncio.sleep(5)
+                    continue
+                except key_manager.FailoverUnavailableError as unavailable:
+                    wait = unavailable.retry_after
+                    wait = 5.0 if wait is None else max(0.5, min(float(wait), 60.0))
+                    summary = key_manager.safe_error_message(unavailable)
+                    log(f"Live connection deferred: {summary}", level="WARN")
+                    self.ui.write_log(f"SYS: AI service temporarily unavailable; retrying shortly.")
+                    self.ui.set_connecting(False)
+                    await asyncio.sleep(wait)
+                    continue
+
+                client = key_manager.create_client(lease.key, api_version="v1beta")
+                # Client construction is synchronous; yield once so a queued
+                # shutdown/cancellation is observed before starting a socket.
+                await asyncio.sleep(0)
                 print("[FRIDAY] 🔌 Connecting...")
                 if not (self._wake_mode_active and not self._awake):
                     self.ui.set_state("THINKING")
@@ -3078,7 +3167,9 @@ class FridayLive:
                     client.aio.live.connect(model=LIVE_MODEL, config=config) as session,
                     asyncio.TaskGroup() as tg,
                 ):
-                    backoff = 3  # success resets the backoff
+                    key_manager.report_api_success(lease)
+                    connected_at = time.monotonic()
+                    self._session_generation += 1
                     self.session        = session
                     self._loop          = asyncio.get_running_loop()
                     self._send_lock     = asyncio.Lock()
@@ -3108,9 +3199,16 @@ class FridayLive:
                     tg.create_task(self._scheduler_loop())
                     tg.create_task(self._monitor_loop())
 
-            except Exception as e:
-                error_text = str(e)
-                error_code = getattr(e, "code", None) or getattr(e, "status", None)
+            except asyncio.CancelledError:
+                # Cancellation is control flow, not a provider failure. Release
+                # any half-open single-flight lease without rotating credentials
+                # or retrying/replaying pending input.
+                if key_manager is not None and lease is not None:
+                    key_manager.release_lease(lease)
+                raise
+            except Exception as error:
+                error_text = str(error)  # inspected only for the existing schema guard
+                error_code = getattr(error, "code", None) or getattr(error, "status", None)
                 schema_failure = (
                     str(error_code) == "1007"
                     and any(marker in error_text.lower() for marker in
@@ -3120,48 +3218,75 @@ class FridayLive:
                     and any(marker in error_text.lower() for marker in
                             ("bidigeneratecontentrequest", "missing field", "invalid frame payload"))
                 )
+                if key_manager is None:
+                    import api_keys as key_manager
+                failure = key_manager.report_api_failure(lease, error)
+                terminal_categories = {
+                    "invalid_request", "model_not_found", "not_found", "project_permission",
+                    "billing", "safety_rejection", "cancelled",
+                }
                 if schema_failure:
                     message = ("Fatal Gemini Live setup schema error (1007). "
                                "FRIDAY will not reconnect-loop; validate TOOL_DECLARATIONS "
                                "against google-genai Schema (ARRAY fields need items).")
-                    log(f"{message} Details: {error_text}", level="ERROR")
+                    log(message, level="ERROR")
                     self.ui.write_log(f"SYS: {message}")
-                    self._ready = False
-                    self.session = None
+                    self.ui.set_connecting(False)
+                    stop_after_failure = True
+                else:
+                    log(f"Session error: {failure.summary}", level="ERROR")
+                    print(f"[FRIDAY] ⚠️ {failure.summary}")
+                    if failure.category in terminal_categories:
+                        self.ui.write_log(f"SYS: {failure.summary}")
+                        stop_after_failure = True
+
+            finally:
+                self._ready = False
+                self.session = None
+                self.out_queue = None
+                self.audio_in_queue = None
+                self._session_generation += 1
+                try:
+                    self.set_speaking(False)
+                except Exception:
+                    pass
+                try:
                     self.ui.set_connection(False)
                     self.ui.set_connecting(False)
-                    self.ui.set_state("THINKING")
-                    return
-                log(f"Session error: {e}", level="ERROR")
-                print(f"[FRIDAY] ⚠️ {e}")
-                traceback.print_exc()
-                # Rotate the key on quota/exhaustion so a dead key can't
-                # pin the reconnect loop forever.
-                try:
-                    from api_keys import mark_exhausted
-                    if client is not None and _looks_like_quota(str(e)):
-                        key = getattr(getattr(client, "_api_client", None),
-                                      "api_key", "")
-                        if key:
-                            mark_exhausted(key)
-                        client = None
+                    if self._wake_mode_active and not self._awake:
+                        self._ui_enter_standby()
+                    else:
+                        self.ui.set_state("THINKING")
                 except Exception:
                     pass
 
-            self._ready         = False
-            self.session        = None
-            self.out_queue      = None
-            self.audio_in_queue = None
-            self.set_speaking(False)
-            self.ui.set_connection(False)
-            if self._wake_mode_active and not self._awake:
-                self._ui_enter_standby()
-            else:
-                self.ui.set_state("THINKING")
-            log(f"Session lost — reconnecting in {backoff}s", level="WARN")
-            print(f"[FRIDAY] 🔄 Reconnecting in {backoff}s...")
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+                # Long-running tool coroutines belong to their original session.
+                # Cancellation prevents stale responses entering a new one; a
+                # worker thread already executing is not replayed automatically.
+                pending_tasks = [task for task in tuple(self._background_tasks) if not task.done()]
+                for task in pending_tasks:
+                    task.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                self._background_tasks.clear()
+
+                if client is not None and key_manager is not None:
+                    await key_manager.close_async_client(client)
+
+            if stop_after_failure:
+                return
+            if connected_at is not None and time.monotonic() - connected_at >= 60.0:
+                backoff = 3.0
+            delay = random.uniform(max(0.5, backoff * 0.8), min(60.0, backoff * 1.2))
+            if (failure is not None
+                    and failure.category in {"rate_limited", "daily_quota", "provider_unavailable",
+                                             "network_error", "request_timeout"}
+                    and failure.retry_after_s is not None):
+                delay = max(delay, min(float(failure.retry_after_s), 60.0))
+            log(f"Session lost — reconnecting in {delay:.1f}s", level="WARN")
+            print(f"[FRIDAY] 🔄 Reconnecting in {delay:.1f}s...")
+            await asyncio.sleep(delay)
+            backoff = min(backoff * 2, 60.0)
 
 
 

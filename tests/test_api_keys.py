@@ -20,22 +20,28 @@ class ApiKeysTest(unittest.TestCase):
 
     def setUp(self):
         self._old_path = api_keys.CONFIG_PATH
-        self._old_env_key = os.environ.get("FRIDAY_GEMINI_API_KEY")
-        self._old_env_keys = os.environ.get("FRIDAY_GEMINI_API_KEYS")
-        if self._old_env_key is None:
-            os.environ.pop("FRIDAY_GEMINI_API_KEY", None)
-        if self._old_env_keys is None:
-            os.environ.pop("FRIDAY_GEMINI_API_KEYS", None)
+        self._old_state_path = api_keys.STATE_PATH
+        self._old_env = {
+            name: os.environ.get(name)
+            for name in ("FRIDAY_GEMINI_API_KEY", "FRIDAY_GEMINI_API_KEYS")
+        }
+        # Tests only use synthetic credentials; never inherit a developer's
+        # environment keys or read/write their persisted health state.
+        for name in self._old_env:
+            os.environ.pop(name, None)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        api_keys.CONFIG_PATH = Path(self._tmp.name) / "api_keys.json"
+        api_keys.STATE_PATH = Path(self._tmp.name) / "api_key_state.json"
 
     def tearDown(self):
         api_keys.CONFIG_PATH = self._old_path
-        for name in ("FRIDAY_GEMINI_API_KEY", "FRIDAY_GEMINI_API_KEYS"):
-            if name == "FRIDAY_GEMINI_API_KEY" and self._old_env_key is not None:
-                os.environ[name] = self._old_env_key
-            elif name == "FRIDAY_GEMINI_API_KEYS" and self._old_env_keys is not None:
-                os.environ[name] = self._old_env_keys
-            else:
+        api_keys.STATE_PATH = self._old_state_path
+        for name, value in self._old_env.items():
+            if value is None:
                 os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
     def _write_config(self, data):
         fd, path = tempfile.mkstemp(suffix=".json")
