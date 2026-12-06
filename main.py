@@ -7,12 +7,13 @@ import sys
 import re
 import random
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import traceback
 from pathlib import Path
 
 from logger import setup_logger, log, log_tool
-from config.audio import (AUDIO_END_GRACE_S, SPEAKING_WATCHDOG_S,
+from config.audio import (AUDIO_END_GRACE_S, PLAYBACK_OUTPUT_LATENCY_S,
+                          PLAYBACK_SLICE_BYTES, SPEAKING_WATCHDOG_S,
                           SPEAKING_WATCHDOG_TICK_S)
 
 for _stream in (sys.stdout, sys.stderr):
@@ -97,15 +98,20 @@ MIC_ACTIVITY_RMS = 0.01       # ~327 int16: above room noise, below speech
 # ── Voice barge-in gate (mic frames captured while FRIDAY is speaking) ──────
 # The Live API can only cut off its own speech (default ActivityHandling
 # START_OF_ACTIVITY_INTERRUPTS) when server-side VAD can *hear* the user, so
-# frames must reach the session during playback. These settings keep the
-# assistant's own acoustic echo out of that path: for the first
-# BARGE_IN_ADAPT_S of a response nothing is forwarded while a rolling
-# reference learns the mic envelope; afterwards a frame must sound like user
-# speech (>= BARGE_IN_RMS) and clearly exceed that echo reference.
-BARGE_IN_RMS = 0.02           # normalised RMS floor for user speech
-BARGE_IN_ECHO_FACTOR = 1.5    # speech must exceed the echo reference by 50%
-BARGE_IN_ADAPT_S = 0.6        # echo-learning window at response start
-BARGE_IN_ECHO_ALPHA = 0.25    # per-frame EMA smoothing (64 ms frames)
+# near-end speech frames must reach the session during playback without letting
+# FRIDAY's own acoustic echo trigger false interruptions. When playback PCM is
+# flowing, `_EchoGuard` aligns the mic frame against the recent 24 kHz render
+# reference (decimated to 8 kHz / 2 kHz) and forwards speech via multi-frame
+# confirmation + pre-roll (or immediately for loud near-end speech); when no
+# playback reference is active (e.g. unit-test injection), a conservative
+# fallback envelope gate preserves early loud speech without blinding the gate.
+BARGE_IN_RMS = 0.02           # fallback RMS floor for unreferenced mode
+BARGE_IN_ECHO_FACTOR = 1.5    # fallback speech/echo ratio
+BARGE_IN_ADAPT_S = 0.6        # fallback learning horizon when unreferenced
+BARGE_IN_ECHO_ALPHA = 0.25    # fallback EMA smoothing (64 ms frames)
+BARGE_IN_IMMEDIATE_RMS = 0.08 # high-SNR near-end speech passes with 0-frame lag
+BARGE_IN_PREROLL_FRAMES = 2   # 128 ms onset pre-roll restored on confirmation
+BARGE_IN_REF_ACTIVE_TTL_S = 0.85
 
 # After the provider reports `interrupted`, audio belonging to the cancelled
 # turn may still be in flight. Incoming audio is discarded until that turn's
@@ -275,6 +281,278 @@ def _speech_should_release(silent_for: float, queue_empty: bool) -> bool:
     while the player used a single ``queue.empty()`` sample.
     """
     return bool(queue_empty) and silent_for > AUDIO_END_GRACE_S
+
+
+def _abort_or_stop_stream(stream) -> bool:
+    """Discard queued output audio immediately via ``abort()`` when available.
+
+    Falls back to ``stop()`` for minimal stream wrappers/fakes. Always invoke
+    from the single playback worker thread so PortAudio stream state transitions
+    never race concurrently with ``stream.write()``.
+    """
+    if stream is None:
+        return False
+    abort_fn = getattr(stream, "abort", None)
+    if callable(abort_fn):
+        try:
+            abort_fn()
+            return True
+        except Exception as exc:
+            print(
+                f"[Audio] ⚠️ stream.abort failed ({type(exc).__name__}); "
+                "falling back to stop()"
+            )
+    stop_fn = getattr(stream, "stop", None)
+    if callable(stop_fn):
+        try:
+            stop_fn()
+        except Exception as exc:
+            print(f"[Audio] ⚠️ stream.stop failed ({type(exc).__name__})")
+    return False
+
+
+class _EchoGuard:
+    """Playback-reference-assisted acoustic echo gate & onset detector.
+
+    Maintains a 1024 ms circular buffer of the assistant's own 24 kHz PCM
+    render output decimated cleanly (3:1) to 8 kHz. During active playback,
+    each 64 ms 16 kHz mic frame (decimated 2:1 to 8 kHz) is aligned against the
+    render ring via O(N log N) FFT cross-correlation across 0..960 ms, then
+    projected onto causal 2 kHz reverb-tail + 8 kHz direct/HF subspaces to
+    estimate near-end speech residual energy separately from speaker echo.
+    """
+
+    REF_LEN_8K = 8192   # 1024 ms @ 8 kHz -> up to 960 ms speaker-to-mic delay
+    MIC_LEN_8K = 512    # 64 ms @ 8 kHz (for CHUNK_SIZE == 1024 @ 16 kHz)
+    _OFFS_2K = (-2, -1, 0, 1, 2) + tuple(range(6, 270, 10))
+    _OFFS_HF = (-3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 96, 144)
+
+    def __init__(self, lock: threading.Lock):
+        self._lock = lock
+        self._ref_ring = np.zeros(self.REF_LEN_8K, dtype=np.float32) if np is not None else None
+        self._render_rem = np.zeros(0, dtype=np.float32) if np is not None else None
+        self._has_render = False
+        self._last_render_ts = 0.0
+        self._noise_floor = 0.004
+        self._hits = 0
+        self._hangover = 0
+
+        # Bounded diagnostic counters (read safely under self._lock)
+        self.frames_evaluated = 0
+        self.echo_blocked = 0
+        self.speech_accepted = 0
+        self.preroll_flushes = 0
+        self.last_res_est = 0.0
+        self.last_r2 = 0.0
+
+    def reset_turn_gates(self) -> None:
+        with self._lock:
+            self._hits = 0
+            self._hangover = 0
+
+    def reset_reference(self) -> None:
+        with self._lock:
+            if self._ref_ring is not None:
+                self._ref_ring.fill(0.0)
+            if self._render_rem is not None:
+                self._render_rem = np.zeros(0, dtype=np.float32)
+            self._has_render = False
+            self._last_render_ts = 0.0
+            self._hits = 0
+            self._hangover = 0
+
+    def reset_session(self) -> None:
+        self.reset_reference()
+        with self._lock:
+            self._noise_floor = 0.004
+            self.last_res_est = 0.0
+            self.last_r2 = 0.0
+
+    def has_active_reference(self, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            return bool(self._has_render and (t - self._last_render_ts <= BARGE_IN_REF_ACTIVE_TTL_S))
+
+    def push_render_pcm(self, pcm_bytes: bytes) -> None:
+        if np is None or self._ref_ring is None or not pcm_bytes:
+            return
+        usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if usable <= 0:
+            return
+        samples = np.frombuffer(pcm_bytes[:usable], dtype="<i2").astype(np.float32) / 32768.0
+        self.push_render_samples_24k(samples)
+
+    def push_render_samples_24k(self, samples_24k) -> None:
+        if np is None or self._ref_ring is None or samples_24k is None or len(samples_24k) == 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if self._render_rem is not None and self._render_rem.size:
+                combined = np.concatenate((self._render_rem, samples_24k))
+            else:
+                combined = samples_24k
+            n3 = (len(combined) // 3) * 3
+            rem = len(combined) - n3
+            if n3 == 0:
+                self._render_rem = combined.astype(np.float32, copy=True)
+                return
+            self._render_rem = combined[n3:].astype(np.float32, copy=True) if rem else np.zeros(0, dtype=np.float32)
+            dec = combined[:n3].reshape(-1, 3).mean(axis=1).astype(np.float32)
+            k = len(dec)
+            if k >= self.REF_LEN_8K:
+                self._ref_ring[:] = dec[-self.REF_LEN_8K:]
+            else:
+                self._ref_ring[:-k] = self._ref_ring[k:]
+                self._ref_ring[-k:] = dec
+            self._has_render = True
+            self._last_render_ts = now
+
+    def evaluate(self, samples_16k: "np.ndarray") -> tuple[bool, bool, float, float]:
+        """Classify one 16 kHz normalized frame: (forward, flush_preroll, res_est, r2_best)."""
+        if np is None or self._ref_ring is None:
+            return False, False, 0.0, 0.0
+        with self._lock:
+            ref_copy = self._ref_ring.copy()
+            noise_floor = self._noise_floor
+
+        mic_rms = float(np.sqrt(np.mean(samples_16k * samples_16k)))
+        r2_best = 0.0
+        res_est = mic_rms
+
+        if mic_rms < 1e-6:
+            speech_like = False
+        elif len(samples_16k) != CHUNK_SIZE:
+            thresh = max(0.009, 2.3 * noise_floor)
+            speech_like = mic_rms >= thresh
+        else:
+            x = samples_16k.reshape(-1, 2).mean(axis=1).astype(np.float32)
+            x_ac = x - float(np.mean(x))
+            x_energy = float(np.dot(x_ac, x_ac))
+            ref_rms = float(np.sqrt(np.mean(ref_copy * ref_copy)))
+
+            if ref_rms < 0.0025 or x_energy < 1e-8:
+                thresh = max(0.009, 2.3 * noise_floor)
+                speech_like = mic_rms >= thresh
+            else:
+                n_fft = self.REF_LEN_8K
+                r_fft = np.fft.rfft(ref_copy, n=n_fft)
+                x_fft = np.fft.rfft(x_ac[::-1], n=n_fft)
+                conv = np.fft.irfft(r_fft * x_fft, n=n_fft)
+                r2_csum = np.concatenate(([0.0], np.cumsum(ref_copy.astype(np.float64) ** 2)))
+                ends = np.arange(self.MIC_LEN_8K - 1, n_fft)
+                starts = ends - (self.MIC_LEN_8K - 1)
+                win_e = r2_csum[starts + self.MIC_LEN_8K] - r2_csum[starts]
+
+                min_win_e = max(self.MIC_LEN_8K * (0.002 ** 2), 0.008 * float(np.max(win_e)))
+                valid = win_e >= min_win_e
+                if not np.any(valid):
+                    thresh = max(0.009, 2.3 * noise_floor)
+                    speech_like = mic_rms >= thresh
+                else:
+                    ncc_curve = np.zeros_like(win_e)
+                    ncc_curve[valid] = np.clip(
+                        np.abs(conv[ends[valid]]) / np.sqrt(win_e[valid] * x_energy),
+                        0.0,
+                        1.0,
+                    )
+                    best_start = int(starts[int(np.argmax(ncc_curve))])
+
+                    # 2 kHz reverb-tail subspace projection (0..135 ms @ 0.5 ms/sample)
+                    ref_2k = ref_copy.reshape(-1, 4).mean(axis=1)
+                    x_2k = x_ac.reshape(-1, 4).mean(axis=1)
+                    b2 = best_start // 4
+                    m2 = len(x_2k)
+                    cols = []
+                    for off in self._OFFS_2K:
+                        s = b2 - off
+                        if s >= 0 and s + m2 <= len(ref_2k):
+                            col = ref_2k[s:s + m2]
+                            if float(np.dot(col, col)) > 1e-8:
+                                cols.append(col - float(np.mean(col)))
+                    r2_wav = 0.0
+                    if cols:
+                        a_mat = np.column_stack(cols).astype(np.float64)
+                        ata = a_mat.T @ a_mat
+                        reg = 1e-5 * m2 + 0.01 * float(np.trace(ata)) / len(cols)
+                        ata[np.diag_indices_from(ata)] += reg
+                        w = np.linalg.solve(ata, a_mat.T @ x_2k.astype(np.float64))
+                        res_2k = x_2k.astype(np.float64) - (a_mat @ w)
+                        x2k_e = float(np.mean(x_2k.astype(np.float64) ** 2)) or 1e-12
+                        r2_wav = max(0.0, 1.0 - float(np.mean(res_2k ** 2)) / x2k_e)
+
+                    # 8 kHz direct-path + early high-frequency reflection fit
+                    cols_hf = []
+                    for off in self._OFFS_HF:
+                        s = best_start - off
+                        if s >= 0 and s + self.MIC_LEN_8K <= n_fft:
+                            col = ref_copy[s:s + self.MIC_LEN_8K]
+                            if float(np.dot(col, col)) > 1e-8:
+                                cols_hf.append(col - float(np.mean(col)))
+                    r2_hf = 0.0
+                    if cols_hf:
+                        ah = np.column_stack(cols_hf).astype(np.float64)
+                        atah = ah.T @ ah
+                        regh = 1e-5 * self.MIC_LEN_8K + 0.015 * float(np.trace(atah)) / len(cols_hf)
+                        atah[np.diag_indices_from(atah)] += regh
+                        wh = np.linalg.solve(atah, ah.T @ x_ac.astype(np.float64))
+                        res_h = x_ac.astype(np.float64) - (ah @ wh)
+                        xh_e = float(np.mean(x_ac.astype(np.float64) ** 2)) or 1e-12
+                        r2_hf = max(0.0, 1.0 - float(np.mean(res_h ** 2)) / xh_e)
+
+                    r2_best = max(r2_wav, r2_hf)
+                    res_est = mic_rms * float(np.sqrt(max(0.0, 1.0 - r2_best)))
+                    pred_est = mic_rms * float(np.sqrt(r2_best))
+                    noise_gate = max(0.009, 2.3 * noise_floor)
+                    res_floor = max(noise_gate, 0.22 * pred_est)
+                    is_echo = (r2_best >= 0.80) or (res_est < res_floor)
+                    speech_like = (mic_rms >= noise_gate) and (not is_echo)
+
+        with self._lock:
+            self.frames_evaluated += 1
+            self.last_res_est = res_est
+            self.last_r2 = r2_best
+            if not speech_like and res_est < 0.015:
+                self._noise_floor += 0.04 * (min(mic_rms, res_est) - self._noise_floor)
+            if speech_like:
+                was_passing = (self._hits >= 2) or (self._hangover > 0)
+                prev_hits = self._hits
+                if res_est >= BARGE_IN_IMMEDIATE_RMS and r2_best < 0.50:
+                    self._hits = 2
+                    self._hangover = 3
+                    flush_pr = (not was_passing) and (prev_hits >= 1)
+                else:
+                    self._hits += 1
+                    if self._hits >= 2:
+                        self._hangover = 3
+                        flush_pr = (not was_passing) and (prev_hits >= 1)
+                    else:
+                        self.echo_blocked += 1
+                        return False, False, res_est, r2_best
+                self.speech_accepted += 1
+                if flush_pr:
+                    self.preroll_flushes += 1
+                return True, flush_pr, res_est, r2_best
+
+            self._hits = 0
+            if self._hangover > 0:
+                self._hangover -= 1
+                self.speech_accepted += 1
+                return True, False, res_est, r2_best
+            self.echo_blocked += 1
+            return False, False, res_est, r2_best
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "frames_evaluated": self.frames_evaluated,
+                "echo_blocked": self.echo_blocked,
+                "speech_accepted": self.speech_accepted,
+                "preroll_flushes": self.preroll_flushes,
+                "noise_floor": round(self._noise_floor, 5),
+                "last_res_est": round(self.last_res_est, 5),
+                "last_r2": round(self.last_r2, 4),
+                "has_render": self._has_render,
+            }
 
 
 def _get_api_key() -> str:
@@ -1635,12 +1913,18 @@ class FridayLive:
         self._barge_lock = threading.Lock()
         self._echo_ref = 0.0
         self._speech_started_at = 0.0
+        self._echo_guard = _EchoGuard(self._barge_lock)
+        self._barge_preroll = deque(maxlen=BARGE_IN_PREROLL_FRAMES)
+        self._last_barge_flush_preroll = False
+        self._last_barge_log_ts = 0.0
 
         # Interruption lifecycle. Mutated only by the receive task: once the
         # provider reports `interrupted`, obsolete playback is invalidated and
         # audio of the cancelled turn is quarantined until its turn_complete.
         self._intake_quarantined = False
         self._interrupted_turn_pending = False
+        self._active_response_open = False
+        self._turn_already_completed = False
         self._interruption_at = 0.0
         self._playback_epoch = 0
 
@@ -2015,13 +2299,15 @@ class FridayLive:
             self._is_speaking = value
         if value:
             if not was:
-                # Fresh response: restart the echo-learning window before the
-                # barge-in gate may forward mic frames again.
+                # Fresh response: reset fallback echo state and onset gates
+                # before the barge-in gate evaluates the next mic frame.
                 with self._barge_lock:
                     self._echo_ref = 0.0
                     self._speech_started_at = time.monotonic()
+                self._echo_guard.reset_turn_gates()
             self._set_phase(PHASE_SPEAKING)
         elif was:
+            self._echo_guard.reset_turn_gates()
             self.ui._dispatch(self.ui.bridge.setAmplitude, 0.0)
             # The idle window starts only once playback has drained, so the
             # user always gets the full timeout to reply to a finished answer.
@@ -2790,15 +3076,32 @@ class FridayLive:
             awake_for_mic = not self._wake_mode_active or self._awake
             if (not self.ui.muted and not recording and awake_for_mic):
                 if not assistant_speaking:
+                    self._barge_preroll.clear()
+                    self._last_barge_flush_preroll = False
                     forward = True
                 else:
                     # Barge-in: while FRIDAY is speaking, only frames that
-                    # sound like user speech (and clearly exceed the recent
-                    # acoustic echo) reach the provider's server-side VAD.
+                    # sound like user speech (and clearly exceed the playback
+                    # echo reference) reach the provider's server-side VAD.
                     forward = self._barge_in_passes(indata)
+                    if forward and self._last_barge_flush_preroll:
+                        self._last_barge_flush_preroll = False
+                        for pr_data in list(self._barge_preroll):
+                            loop.call_soon_threadsafe(self._safe_put_mic, pr_data)
+                        self._barge_preroll.clear()
+                    elif not forward:
+                        try:
+                            if indata is not None and getattr(indata, "size", 0) > 0:
+                                self._barge_preroll.append(indata.tobytes())
+                        except Exception:
+                            pass
                 if forward:
                     data = indata.tobytes()
                     loop.call_soon_threadsafe(self._safe_put_mic, data)
+            else:
+                self._barge_preroll.clear()
+                self._last_barge_flush_preroll = False
+                self._echo_guard.reset_turn_gates()
 
             # Voice reactivity: feed live mic energy to the Siri orb so the
             # ribbons respond to the user's voice in real time. Kept cheap and
@@ -2823,27 +3126,32 @@ class FridayLive:
                 self._last_mic_amp_ts = now
                 self.ui._dispatch(self.ui.bridge.setAmplitude, amp)
 
-        if sd is None:
-            print("[FRIDAY] ⚠️ sounddevice not available — mic disabled")
-            while True:
-                await asyncio.sleep(3600)
-
         try:
-            with sd.InputStream(
-                samplerate=SEND_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-                callback=callback,
-            ):
-                print("[FRIDAY] 🎤 Mic stream open")
+            if sd is None:
+                print("[FRIDAY] ⚠️ sounddevice not available — mic disabled")
                 while True:
-                    await asyncio.sleep(0.1)
-        except Exception as e:
-            print(f"[FRIDAY] ⚠️ Microphone unavailable ({e}) — continuing in text mode")
-            self.ui.write_log(f"SYS: Mic unavailable ({str(e)[:60]}).")
-            while True:
-                await asyncio.sleep(3600)
+                    await asyncio.sleep(3600)
+
+            try:
+                with sd.InputStream(
+                    samplerate=SEND_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                    callback=callback,
+                ):
+                    print("[FRIDAY] 🎤 Mic stream open")
+                    while True:
+                        await asyncio.sleep(0.1)
+            except Exception as e:
+                print(f"[FRIDAY] ⚠️ Microphone unavailable ({e}) — continuing in text mode")
+                self.ui.write_log(f"SYS: Mic unavailable ({str(e)[:60]}).")
+                while True:
+                    await asyncio.sleep(3600)
+        finally:
+            self._barge_preroll.clear()
+            self._last_barge_flush_preroll = False
+            self._echo_guard.reset_turn_gates()
 
     def _safe_put_mic(self, data):
         try:
@@ -2851,43 +3159,60 @@ class FridayLive:
         except asyncio.QueueFull:
             pass
 
+    def barge_in_diagnostics(self) -> dict:
+        """Return bounded diagnostic counters for echo suppression & barge-in."""
+        stats = self._echo_guard.stats()
+        stats["playback_epoch"] = self._playback_epoch
+        stats["intake_quarantined"] = self._intake_quarantined
+        return stats
+
     def _barge_in_passes(self, indata) -> bool:
         """Echo-aware decision for one mic frame captured during playback.
 
-        Runs on the PortAudio callback thread. A frame is forwarded only when
-        it looks like user speech rather than the assistant's own echo:
+        Runs on the PortAudio callback thread.
 
-        * During the first ``BARGE_IN_ADAPT_S`` of a response nothing is
-          forwarded while a rolling reference learns the mic envelope — that
-          window covers the start of a reply, when echo coupling is highest
-          and the reference is still unset.
-        * Afterwards the frame must reach ``BARGE_IN_RMS`` *and* exceed
-          ``BARGE_IN_ECHO_FACTOR`` times the learned reference. Echo-only
-          input therefore stays blocked while genuine speech opens the path
-          so the provider's server-side VAD can trigger its default
-          ``START_OF_ACTIVITY_INTERRUPTS`` behaviour.
-
-        Sub-threshold frames keep adapting the reference (they are the echo
-        and noise population); qualifying frames never raise it, so a long
-        utterance cannot push its own threshold above itself.
+        * When playback PCM is flowing through ``_play_audio``,
+          ``self._echo_guard`` aligns each mic frame against the recent 24 kHz
+          render reference (across 0..960 ms) and separates near-end user
+          speech from linear/reverberant speaker echo with multi-frame
+          confirmation + onset pre-roll (0 ms lag for high-SNR barge-in).
+        * When no recent playback reference exists (e.g. pre-audio window or
+          unit tests invoking the gate directly), falls back to the envelope
+          threshold ``max(BARGE_IN_RMS, BARGE_IN_ECHO_FACTOR * _echo_ref)``
+          while still allowing high-SNR early speech (>= ``BARGE_IN_IMMEDIATE_RMS``).
         """
         if np is None:
             return False
         try:
             if indata is None or getattr(indata, "size", 0) == 0:
                 return False
-            rms = (float(np.sqrt(np.mean(np.square(
-                indata.astype(np.float32))))) / 32768.0)
+            arr = indata.astype(np.float32).reshape(-1)
+            if arr.size == 0 or not np.all(np.isfinite(arr)):
+                return False
+            samples = arr / 32768.0
         except Exception:
             return False
-        if not np.isfinite(rms):
-            # Defensive: NaN from malformed driver data must never compare
-            # False against the floor (NaN comparisons are always False)
-            # and slip an unusable frame into the Live stream.
-            return False
+
         now = time.monotonic()
+        if self._echo_guard.has_active_reference(now):
+            forward, flush_pr, res_est, r2_best = self._echo_guard.evaluate(samples)
+            self._last_barge_flush_preroll = flush_pr
+            if forward and (now - self._last_barge_log_ts >= 1.0):
+                self._last_barge_log_ts = now
+                print(
+                    f"[BargeIn] 🎙️ Speech accepted during playback "
+                    f"(res={res_est:.3f}, r2={r2_best:.2f}, preroll={flush_pr})"
+                )
+            return forward
+
+        self._last_barge_flush_preroll = False
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        if not np.isfinite(rms):
+            return False
         with self._barge_lock:
             if now - self._speech_started_at < BARGE_IN_ADAPT_S:
+                if rms >= BARGE_IN_IMMEDIATE_RMS:
+                    return True
                 self._echo_ref += BARGE_IN_ECHO_ALPHA * (rms - self._echo_ref)
                 return False
             floor = max(BARGE_IN_RMS, BARGE_IN_ECHO_FACTOR * self._echo_ref)
@@ -2914,23 +3239,30 @@ class FridayLive:
             return False
         return True
 
-    def _accept_interruption(self) -> None:
+    def _accept_interruption(self, *, quarantine: bool = True) -> None:
         """Invalidate everything that belongs to an interrupted response.
 
         The single local interruption lifecycle: called from the receive task
         when the provider reports ``server_content.interrupted`` — the
         documented signal to stop playback and empty the queue. It bumps the
-        playback epoch (so a chunk dequeued but not yet written is dropped),
-        flushes queued audio, releases the speaking flag (which re-opens the
-        mic gate) and quarantines late audio of the cancelled turn. Idempotent
-        and fully synchronous: it never touches the Live session, the mic
-        queue or the wake state, so repeated interruptions cannot leak
-        resources and the next response starts from a clean slate.
+        playback epoch (so a chunk or slice dequeued by ``_play_audio`` is
+        aborted immediately), flushes queued audio, releases the speaking flag
+        (which re-opens the mic gate) and quarantines late audio of an active
+        cancelled turn until its ``turn_complete``. Idempotent and fully
+        synchronous: it never touches the Live session, the mic queue or the
+        wake state, so repeated interruptions cannot leak resources and the
+        next response starts from a clean slate.
         """
         self._playback_epoch += 1
-        self._intake_quarantined = True
-        self._interrupted_turn_pending = True
-        self._interruption_at = time.monotonic()
+        self._active_response_open = False
+        self._turn_already_completed = False
+        if quarantine:
+            self._intake_quarantined = True
+            self._interrupted_turn_pending = True
+            self._interruption_at = time.monotonic()
+        else:
+            self._intake_quarantined = False
+            self._interrupted_turn_pending = False
         self._turn_complete = False
         dropped = 0
         queue = self.audio_in_queue
@@ -3013,6 +3345,8 @@ class FridayLive:
         # by the previous session must never mute its successor.
         self._intake_quarantined = False
         self._interrupted_turn_pending = False
+        self._active_response_open = False
+        self._turn_already_completed = False
         out_buf, in_buf = [], []
         input_approval_handled = False
 
@@ -3026,11 +3360,22 @@ class FridayLive:
                     # Checked before the data branch so a message carrying
                     # both fields can never retain obsolete audio.
                     if sc is not None and getattr(sc, "interrupted", False):
-                        self._accept_interruption()
+                        # If the previous provider turn already emitted
+                        # `turn_complete` and no new response has started on the
+                        # wire, flush local audio/flags without arming intake
+                        # quarantine for a phantom second `turn_complete`.
+                        idle_after_turn = (
+                            self._turn_already_completed
+                            and not self._active_response_open
+                        )
+                        self._accept_interruption(quarantine=not idle_after_turn)
 
                     if (response.data
                             and not getattr(self.ui, "silent_mode", False)
                             and not self._is_intake_quarantined()):
+                        self._turn_complete = False
+                        self._turn_already_completed = False
+                        self._active_response_open = True
                         self.audio_in_queue.put_nowait(response.data)
 
                     if sc:
@@ -3043,6 +3388,9 @@ class FridayLive:
                             # the mic gate the interruption just reopened).
                             if (not getattr(self.ui, "silent_mode", False)
                                     and not self._is_intake_quarantined()):
+                                self._turn_complete = False
+                                self._turn_already_completed = False
+                                self._active_response_open = True
                                 self.set_speaking(True)
                             txt = sc.output_transcription.text.strip()
                             if txt:
@@ -3058,6 +3406,8 @@ class FridayLive:
 
                         if sc.turn_complete:
                             self._note_activity()
+                            self._active_response_open = False
+                            self._turn_already_completed = True
                             if self._interrupted_turn_pending:
                                 # This completes the *cancelled* turn: the
                                 # playback release flag belongs to the real
@@ -3253,13 +3603,24 @@ class FridayLive:
                 self.set_speaking(False)
 
         stream = None
+        stream_stopped = False
+        last_epoch = self._playback_epoch
         try:
-            stream = sd.RawOutputStream(
-                samplerate=RECEIVE_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-            )
+            try:
+                stream = sd.RawOutputStream(
+                    samplerate=RECEIVE_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                    latency=PLAYBACK_OUTPUT_LATENCY_S,
+                )
+            except TypeError:
+                stream = sd.RawOutputStream(
+                    samplerate=RECEIVE_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                )
             stream.start()
             while True:
                 # ── drain with a bounded wait ───────────────────────────────
@@ -3275,6 +3636,11 @@ class FridayLive:
                         timeout=SPEAKING_WATCHDOG_TICK_S,
                     )
                 except asyncio.TimeoutError:
+                    if self._playback_epoch != last_epoch:
+                        if not stream_stopped:
+                            await asyncio.to_thread(_abort_or_stop_stream, stream)
+                            stream_stopped = True
+                        last_epoch = self._playback_epoch
                     silent_for = (time.monotonic()
                                   - self._last_audio_write_ts)
                     if self._is_speaking and (
@@ -3290,6 +3656,11 @@ class FridayLive:
                 # it must never reach the device (the flush cannot see it
                 # anymore).
                 epoch = self._playback_epoch
+                if epoch != last_epoch:
+                    if not stream_stopped:
+                        await asyncio.to_thread(_abort_or_stop_stream, stream)
+                        stream_stopped = True
+                    last_epoch = epoch
                 if getattr(self.ui, "silent_mode", False):
                     self.set_speaking(False)
                     continue
@@ -3308,19 +3679,63 @@ class FridayLive:
                     # Interruption was accepted while this chunk was in the
                     # dequeue→write window: drop it, never replay it.
                     continue
-                await asyncio.to_thread(stream.write, chunk)
-                self._last_audio_write_ts = time.monotonic()
+
+                if not chunk:
+                    continue
+                if stream_stopped:
+                    await asyncio.to_thread(stream.start)
+                    stream_stopped = False
+
+                total_slices = max(
+                    1,
+                    (len(chunk) + PLAYBACK_SLICE_BYTES - 1) // PLAYBACK_SLICE_BYTES,
+                )
+                aborted = False
+                for slice_idx, offset in enumerate(
+                    range(0, len(chunk), PLAYBACK_SLICE_BYTES)
+                ):
+                    if (epoch != self._playback_epoch
+                            or getattr(self.ui, "silent_mode", False)):
+                        if not stream_stopped:
+                            await asyncio.to_thread(_abort_or_stop_stream, stream)
+                            stream_stopped = True
+                        last_epoch = self._playback_epoch
+                        aborted = True
+                        break
+                    slice_bytes = chunk[offset:offset + PLAYBACK_SLICE_BYTES]
+                    if len(slice_bytes) >= 6:
+                        self._echo_guard.push_render_pcm(slice_bytes)
+                    await asyncio.to_thread(stream.write, slice_bytes)
+                    self._last_audio_write_ts = time.monotonic()
+                    if epoch != self._playback_epoch:
+                        if not stream_stopped:
+                            await asyncio.to_thread(_abort_or_stop_stream, stream)
+                            stream_stopped = True
+                        last_epoch = self._playback_epoch
+                        aborted = True
+                        print(
+                            f"[Audio] ⏹ Aborted active playback after "
+                            f"{slice_idx + 1}/{total_slices} slice(s) "
+                            f"(epoch {epoch}->{self._playback_epoch})"
+                        )
+                        break
+
+                if aborted:
+                    continue
 
                 # Release only after the queue has been *continuously* empty
                 # for the grace period. A single `.empty()` sample is true
                 # between every chunk at the network's natural pacing, which
                 # is what truncated replies mid-sentence.
-                if self._turn_complete and self.audio_in_queue.empty():
+                if (epoch == self._playback_epoch
+                        and self._turn_complete
+                        and self.audio_in_queue.empty()):
                     deadline = time.monotonic() + AUDIO_END_GRACE_S
                     while (time.monotonic() < deadline
                            and self.audio_in_queue.empty()):
                         await asyncio.sleep(0.02)
-                    if self.audio_in_queue.empty():
+                    if (epoch == self._playback_epoch
+                            and self.audio_in_queue.empty()):
                         self._turn_complete = False
                         self.set_speaking(False)
         except Exception as e:
@@ -3332,9 +3747,10 @@ class FridayLive:
                 self.set_speaking(False)
         finally:
             self.set_speaking(False)
+            self._echo_guard.reset_reference()
             if stream:
+                _abort_or_stop_stream(stream)
                 try:
-                    stream.stop()
                     stream.close()
                 except Exception:
                     pass
@@ -3397,6 +3813,13 @@ class FridayLive:
                     key_manager.report_api_success(lease)
                     connected_at = time.monotonic()
                     self._session_generation += 1
+                    self._echo_guard.reset_session()
+                    self._barge_preroll.clear()
+                    self._last_barge_flush_preroll = False
+                    self._turn_complete   = False
+                    with self._barge_lock:
+                        self._echo_ref = 0.0
+                        self._speech_started_at = 0.0
                     self.session        = session
                     self._loop          = asyncio.get_running_loop()
                     self._send_lock     = asyncio.Lock()

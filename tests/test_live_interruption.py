@@ -134,13 +134,13 @@ async def _drain(loop_count: int = 3):
 # Group A — voice activity and input gating
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_barge_gate_adapt_window_blocks_everything_including_loud_speech():
-    """The first BARGE_IN_ADAPT_S of a response is echo-learning only."""
+def test_barge_gate_early_response_accepts_loud_speech_and_blocks_echo_noise():
+    """Early response must not suppress loud barge-in, while blocking echo/noise."""
     live = _live()
-    live.set_speaking(True)                       # starts the adapt window
-    assert live._barge_in_passes(_frame(0.30)) is False   # loud speech too
+    live.set_speaking(True)
     assert live._barge_in_passes(_frame(0.05)) is False   # acoustic echo
     assert live._barge_in_passes(_frame(0.01)) is False   # room noise
+    assert live._barge_in_passes(_frame(0.30)) is True    # loud early speech passes immediately
 
 
 def test_barge_gate_blocks_echo_reference_and_forwards_genuine_speech():
@@ -823,3 +823,516 @@ def test_interrupted_turn_does_not_touch_one_shot_confirmation_state():
     assert live._has_human_confirmation("tok-1") is True
     assert live._consume_human_confirmation(True, "tok-1") is True
     assert live._consume_human_confirmation(True, "tok-1") is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group H — playback-reference echo suppression, sliced abort, pre-roll & races
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _synth_voice(n_samples: int, sr: int, seed: int = 7, f0: float = 170.0,
+                 rms_target: float = 0.12) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    t = np.arange(n_samples, dtype=np.float64) / sr
+    f0_t = f0 * (1.0 + 0.08 * np.sin(2.0 * np.pi * 1.6 * t))
+    phase = 2.0 * np.pi * np.cumsum(f0_t) / sr
+    sig = (
+        0.55 * np.sin(phase)
+        + 0.30 * np.sin(2.0 * phase + 0.4)
+        + 0.20 * np.sin(3.0 * phase + 1.1)
+        + rng.normal(0.0, 0.08, size=n_samples)
+    )
+    syll = 0.55 + 0.45 * np.sin(2.0 * np.pi * 3.8 * t)
+    out = sig * np.clip(syll, 0.08, 1.0)
+    cur = float(np.sqrt(np.mean(out * out))) or 1.0
+    return np.clip(out * (rms_target / cur), -0.98, 0.98)
+
+
+def _echo_from_24k(spk_24k: np.ndarray, delay_ms: float, gain,
+                   reverb: bool = True, clip_level: float | None = None,
+                   highpass: bool = False) -> np.ndarray:
+    kernel = np.hanning(7)
+    kernel /= kernel.sum()
+    filtered = np.convolve(spk_24k, kernel, mode="same")
+    n16 = int(round(len(spk_24k) * 16000 / 24000))
+    spk_16k = np.interp(np.linspace(0, len(filtered) - 1, n16), np.arange(len(filtered)), filtered)
+    if highpass:
+        hp = np.zeros_like(spk_16k)
+        for i in range(1, len(spk_16k)):
+            hp[i] = 0.89 * (hp[i - 1] + spk_16k[i] - spk_16k[i - 1])
+        spk_16k = hp
+    d = int(round(delay_ms * 16000 / 1000.0))
+    out = np.zeros_like(spk_16k)
+    if d < len(spk_16k):
+        out[d:] += spk_16k[:len(spk_16k) - d]
+    if reverb:
+        for tap_ms, tap_g in ((18.0, 0.35), (42.0, 0.18), (75.0, 0.08)):
+            td = d + int(round(tap_ms * 16000 / 1000.0))
+            if td < len(spk_16k):
+                out[td:] += tap_g * spk_16k[:len(spk_16k) - td]
+    out = out * gain
+    if clip_level is not None:
+        out = np.clip(out, -clip_level, clip_level)
+    return out
+
+
+def _to_i16(x: np.ndarray) -> np.ndarray:
+    return np.clip(np.round(x * 32767.0), -32768, 32767).astype(np.int16)
+
+
+def _run_echo_guard_trace(live, spk_24k: np.ndarray, mic_16k: np.ndarray,
+                          spk_start_frame: int = 0) -> list[bool]:
+    decisions = []
+    n_frames = len(mic_16k) // main.CHUNK_SIZE
+    live.set_speaking(True)
+    for idx in range(n_frames):
+        if idx >= spk_start_frame:
+            s0 = int(round((idx - spk_start_frame) * main.CHUNK_SIZE * 24000 / 16000))
+            s1 = int(round((idx - spk_start_frame + 1) * main.CHUNK_SIZE * 24000 / 16000))
+            if s1 <= len(spk_24k):
+                live._echo_guard.push_render_pcm(_to_i16(spk_24k[s0:s1]).tobytes())
+        decisions.append(bool(live._barge_in_passes(
+            _to_i16(mic_16k[idx * main.CHUNK_SIZE:(idx + 1) * main.CHUNK_SIZE])
+        )))
+    return decisions
+
+
+@pytest.mark.parametrize("delay_ms", [85.0, 520.0])
+def test_echo_guard_blocks_dynamic_reverberant_echo_and_gain_jumps(delay_ms):
+    """Dynamic TTS echo (delayed, reverberant, and stepping 0.15 -> 0.80) stays blocked."""
+    dur = 3.0
+    spk = _synth_voice(int(dur * 24000), 24000, seed=11, f0=195.0, rms_target=0.14)
+    n16 = int(dur * 16000)
+    gain = np.where(np.arange(n16) < int(1.4 * 16000), 0.15, 0.80)
+    amb = np.random.default_rng(12).normal(0.0, 0.004, n16)
+    mic = _echo_from_24k(spk, delay_ms=delay_ms, gain=gain, reverb=True) + amb
+    decisions = _run_echo_guard_trace(_live(), spk, mic)
+    assert sum(decisions) == 0
+
+
+def test_echo_guard_blocks_clipped_and_highpassed_echo():
+    """Speaker clipping and 300 Hz laptop high-pass rolloff remain rejected."""
+    dur = 3.0
+    spk = _synth_voice(int(dur * 24000), 24000, seed=19, f0=190.0, rms_target=0.28)
+    amb = np.random.default_rng(20).normal(0.0, 0.004, int(dur * 16000))
+    mic = _echo_from_24k(spk, delay_ms=90.0, gain=0.55, reverb=True,
+                         clip_level=0.35, highpass=True) + amb
+    decisions = _run_echo_guard_trace(_live(), spk, mic)
+    assert sum(decisions) == 0
+
+
+def test_echo_guard_accepts_early_quiet_and_double_talk_speech():
+    """Early barge-in, quiet speech, and double-talk pass while echo outside stays blocked."""
+    dur = 3.0
+    n16 = int(dur * 16000)
+    rng = np.random.default_rng(33)
+    amb = rng.normal(0.0, 0.003, n16)
+
+    # 1) Early interruption (0.15s .. 0.65s) over active echo
+    spk1 = _synth_voice(int(dur * 24000), 24000, seed=31, f0=195.0, rms_target=0.14)
+    usr1 = np.zeros(n16)
+    usr1[int(0.15 * 16000):int(0.65 * 16000)] = _synth_voice(
+        int(0.50 * 16000), 16000, seed=32, f0=120.0, rms_target=0.06
+    )
+    d_early = _run_echo_guard_trace(_live(), spk1, _echo_from_24k(spk1, 90.0, 0.30) + usr1 + amb)
+    early_tp = sum(d_early[i] for i in range(int(0.15 / 0.064) + 1, int(0.65 / 0.064)))
+    early_outside_fp = sum(d_early[i] for i in range(int(0.95 / 0.064), len(d_early)))
+    assert early_tp >= 4
+    assert early_outside_fp == 0
+
+    # 2) Quiet speech (0.018 RMS) over mild headphone echo
+    spk2 = _synth_voice(int(dur * 24000), 24000, seed=34, f0=195.0, rms_target=0.04)
+    usr2 = np.zeros(n16)
+    usr2[int(1.0 * 16000):int(2.2 * 16000)] = _synth_voice(
+        int(1.2 * 16000), 16000, seed=35, f0=125.0, rms_target=0.018
+    )
+    d_quiet = _run_echo_guard_trace(_live(), spk2, _echo_from_24k(spk2, 50.0, 0.05, reverb=False) + usr2 + amb * 0.5)
+    quiet_tp = sum(d_quiet[i] for i in range(int(1.0 / 0.064) + 1, int(2.2 / 0.064)))
+    assert quiet_tp >= 10
+
+    # 3) Double-talk (0.055 user over ~0.045 echo)
+    spk3 = _synth_voice(int(dur * 24000), 24000, seed=36, f0=195.0, rms_target=0.12)
+    usr3 = np.zeros(n16)
+    usr3[int(1.0 * 16000):int(2.2 * 16000)] = _synth_voice(
+        int(1.2 * 16000), 16000, seed=37, f0=118.0, rms_target=0.055
+    )
+    d_dt = _run_echo_guard_trace(_live(), spk3, _echo_from_24k(spk3, 95.0, 0.38) + usr3 + amb)
+    dt_tp = sum(d_dt[i] for i in range(int(1.0 / 0.064) + 1, int(2.2 / 0.064)))
+    assert dt_tp >= 12
+
+
+def test_echo_guard_handles_early_set_speaking_and_rejects_clicks():
+    """output_transcription arriving 500ms before audio and impulsive clicks stay blocked."""
+    dur = 3.0
+    spk = _synth_voice(int(dur * 24000), 24000, seed=41, f0=195.0, rms_target=0.14)
+    n16 = int(dur * 16000)
+    amb = np.random.default_rng(42).normal(0.0, 0.004, n16)
+
+    # Late audio after early set_speaking
+    delay_frames = int(0.5 / 0.064)
+    mic_late = np.zeros(n16)
+    s_off = delay_frames * main.CHUNK_SIZE
+    tail = _echo_from_24k(spk, 80.0, 0.45)
+    mic_late[s_off:] = tail[:n16 - s_off]
+    mic_late += amb
+    assert sum(_run_echo_guard_trace(_live(), spk, mic_late, spk_start_frame=delay_frames)) == 0
+
+    # Single impulsive click frame
+    mic_click = amb.copy()
+    mic_click[15 * main.CHUNK_SIZE + 100:15 * main.CHUNK_SIZE + 220] = 0.15
+    assert sum(_run_echo_guard_trace(_live(), np.zeros(int(dur * 24000)), mic_click)) == 0
+
+
+def test_listen_audio_callback_flushes_preroll_on_confirmed_barge_in(monkeypatch):
+    """Confirmed moderate speech flushes pre-roll onset frames ahead of current frame."""
+    async def scenario():
+        live = _live()
+        task, stream = await _mic_stream(monkeypatch, live)
+        live.set_speaking(True)
+        # Prime active silent playback reference so _EchoGuard handles evaluation
+        live._echo_guard.push_render_pcm(b"\x00" * main.PLAYBACK_SLICE_BYTES)
+
+        # Frame 1: quiet/moderate speech onset (0.03 RMS < immediate 0.08) -> held in pre-roll
+        f1 = _to_i16(_synth_voice(main.CHUNK_SIZE, 16000, seed=51, rms_target=0.03))
+        stream.callback(f1, main.CHUNK_SIZE, None, None)
+        await _drain()
+        assert live.out_queue.qsize() == 0
+
+        # Frame 2: second consecutive speech frame confirms -> pre-roll + f2 both queued
+        f2 = _to_i16(_synth_voice(main.CHUNK_SIZE, 16000, seed=52, rms_target=0.03))
+        stream.callback(f2, main.CHUNK_SIZE, None, None)
+        await _drain()
+        assert live.out_queue.qsize() == 2
+        assert live.out_queue.get_nowait()["data"] == f1.tobytes()
+        assert live.out_queue.get_nowait()["data"] == f2.tobytes()
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+
+
+def test_play_audio_slices_large_chunk_and_aborts_immediately_on_interruption(monkeypatch):
+    """A 1.0s chunk is sliced into 40ms writes and aborted on interruption without draining."""
+    chunk_1s = (np.ones(24000, dtype=np.int16) * 1000).tobytes()
+    writes = []
+    aborts = []
+    starts = []
+    started_first = threading.Event()
+    release_first = threading.Event()
+
+    class Stream:
+        def __init__(self, **_kw):
+            pass
+
+        def start(self):
+            starts.append(True)
+
+        def write(self, data):
+            writes.append(data)
+            started_first.set()
+            if len(writes) == 1:
+                release_first.wait(timeout=5.0)
+
+        def abort(self):
+            aborts.append(True)
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main, "sd", NS(RawOutputStream=Stream))
+
+    async def scenario():
+        live = _live()
+        live.audio_in_queue = asyncio.Queue()
+        live.audio_in_queue.put_nowait(chunk_1s)
+        live.audio_in_queue.put_nowait(chunk_1s)
+        task = asyncio.create_task(live._play_audio())
+
+        assert await asyncio.to_thread(started_first.wait, 5.0)
+        live._accept_interruption()
+        release_first.set()
+        await asyncio.sleep(0.05)
+
+        # Next valid turn re-starts stream and plays cleanly
+        live.audio_in_queue.put_nowait(b"FRESH")
+        for _ in range(100):
+            if b"FRESH" in writes:
+                break
+            await asyncio.sleep(0.005)
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+    assert len(writes[0]) == main.PLAYBACK_SLICE_BYTES
+    assert writes == [chunk_1s[:main.PLAYBACK_SLICE_BYTES], b"FRESH"]
+    assert len(aborts) >= 1
+    assert len(starts) >= 2
+
+
+def test_stale_turn_complete_cleared_when_next_turn_starts():
+    """Turn 1 completion must not linger once Turn 2 audio begins."""
+    async def scenario():
+        live = _live()
+        live.audio_in_queue = asyncio.Queue()
+        await _run_receive(live, [
+            _msg(data=b"old-1", sc=_content(complete=True)),
+            _msg(data=b"new-1"),
+        ])
+        assert live._turn_complete is False
+        assert live.audio_in_queue.qsize() == 2
+
+    asyncio.run(scenario())
+
+
+def test_idle_interrupted_after_completed_turn_does_not_swallow_next_reply():
+    """An idle/stray interrupted after a finished turn must not drop the next reply."""
+    async def scenario():
+        live = _live()
+        live.audio_in_queue = asyncio.Queue()
+        await _run_receive(live, [
+            _msg(data=b"t1", sc=_content(complete=True)),
+            _msg(sc=_content(interrupted=True)),
+            _msg(data=b"valid-next-reply", sc=_content(complete=True)),
+        ])
+        queued = []
+        while not live.audio_in_queue.empty():
+            queued.append(live.audio_in_queue.get_nowait())
+        assert queued == [b"valid-next-reply"]
+        assert live._intake_quarantined is False
+
+    asyncio.run(scenario())
+
+
+def test_barge_in_diagnostics_and_concurrent_push_evaluate_safety():
+    """Concurrent render pushes, mic evaluations, and turn resets stay race-free."""
+    live = _live()
+    errors = []
+    stop_evt = threading.Event()
+    pcm_slice = _to_i16(_synth_voice(960, 24000, seed=71)).tobytes()
+    mic_frame = _to_i16(_synth_voice(1024, 16000, seed=72))
+
+    def producer():
+        try:
+            while not stop_evt.is_set():
+                live._echo_guard.push_render_pcm(pcm_slice)
+                time.sleep(0.001)
+        except Exception as exc:
+            errors.append(exc)
+
+    def consumer():
+        try:
+            live.set_speaking(True)
+            for i in range(40):
+                live._barge_in_passes(mic_frame)
+                if i == 20:
+                    live.set_speaking(False)
+                    live.set_speaking(True)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=producer)
+    t2 = threading.Thread(target=consumer)
+    t1.start()
+    t2.start()
+    t2.join(timeout=5.0)
+    stop_evt.set()
+    t1.join(timeout=5.0)
+
+    assert not errors
+    diag = live.barge_in_diagnostics()
+    assert diag["frames_evaluated"] > 0
+    assert diag["has_render"] is True
+
+
+def test_quarantine_retains_delayed_obsolete_audio_up_to_2s_guard(monkeypatch):
+    """Delayed stale chunks up to 2.0s after interruption remain quarantined."""
+    assert main.INTERRUPT_STALE_AUDIO_GUARD_S == pytest.approx(2.0)
+    live = _live()
+    live.audio_in_queue = asyncio.Queue()
+    clock = [100.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+
+    live._active_response_open = True
+    live._turn_already_completed = False
+    live._accept_interruption(quarantine=True)
+
+    clock[0] = 100.65
+    assert live._is_intake_quarantined() is True
+    clock[0] = 101.50
+    assert live._is_intake_quarantined() is True
+
+    clock[0] = 102.05
+    assert live._is_intake_quarantined() is False
+    assert live._interrupted_turn_pending is False
+
+
+def test_diffuse_echo_spike_with_high_r2_does_not_bypass_confirmation():
+    """Frames with r2 >= 0.50 never bypass 2-frame confirmation even when residual >= 0.08."""
+    live = _live()
+    guard = live._echo_guard
+    spk_24k = _synth_voice(24000, 24000, seed=123, f0=205.0, rms_target=0.25)
+    guard.push_render_samples_24k(spk_24k)
+
+    echo_16k = _echo_from_24k(spk_24k, delay_ms=80.0, gain=1.2, reverb=True)[8192:8192 + 1024]
+    usr_16k = _synth_voice(1024, 16000, seed=124, f0=112.0, rms_target=0.12)
+    mixed = (echo_16k * 2.0 + usr_16k).astype(np.float32)
+
+    fwd1, fl1, res1, r2_1 = guard.evaluate(mixed)
+    assert 0.50 <= r2_1 < 0.80
+    assert res1 >= main.BARGE_IN_IMMEDIATE_RMS
+    assert fwd1 is False and fl1 is False
+    assert guard._hits == 1
+
+    # Frame 2: pure echo (r2 >= 0.80) resets hits and keeps gate blocked
+    pure_echo = echo_16k.astype(np.float32)
+    fwd2, fl2, _res2, r2_2 = guard.evaluate(pure_echo)
+    assert r2_2 >= 0.80
+    assert fwd2 is False and fl2 is False
+    assert guard._hits == 0 and guard._hangover == 0
+
+
+def test_immediate_high_snr_speech_does_not_flush_prior_echo_preroll():
+    """Immediate 1-frame barge-in (prev_hits==0) must not flush stale echo preroll."""
+    live = _live()
+    guard = live._echo_guard
+    spk_24k = _synth_voice(24000, 24000, seed=131, f0=205.0, rms_target=0.20)
+    guard.push_render_samples_24k(spk_24k)
+
+    # Immediate shout with distinct user pitch (r2 < 0.50): forward=True, flush_pr=False
+    shout = _synth_voice(1024, 16000, seed=132, f0=112.0, rms_target=0.35)
+    fwd, flush_pr, _res, r2 = guard.evaluate(shout.astype(np.float32))
+    assert r2 < 0.50
+    assert fwd is True and flush_pr is False
+
+    # Gradual 2-frame onset (prev_hits 0->1->2): frame 2 flushes preroll
+    guard.reset_turn_gates()
+    quiet = _synth_voice(1024, 16000, seed=133, f0=112.0, rms_target=0.05)
+    fwd_a, fl_a, _, _ = guard.evaluate(quiet.astype(np.float32))
+    fwd_b, fl_b, _, _ = guard.evaluate(quiet.astype(np.float32))
+    assert (fwd_a, fl_a) == (False, False)
+    assert (fwd_b, fl_b) == (True, True)
+
+
+def test_mute_and_listen_shutdown_clear_preroll_and_turn_gates(monkeypatch):
+    """Muting or shutting down _listen_audio clears pre-roll, gates, and session state."""
+    captured_cb = []
+    stream_closed = threading.Event()
+
+    class FakeInputStream:
+        def __init__(self, **kwargs):
+            captured_cb.append(kwargs["callback"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            stream_closed.set()
+
+    monkeypatch.setattr(main, "sd", NS(InputStream=FakeInputStream))
+
+    async def scenario():
+        live = _live()
+        live.out_queue = asyncio.Queue(maxsize=64)
+        live.set_speaking(True)
+        live._echo_guard.push_render_pcm(_to_i16(_synth_voice(960, 24000, seed=141, f0=205.0, rms_target=0.14)).tobytes())
+
+        task = asyncio.create_task(live._listen_audio())
+        for _ in range(50):
+            if captured_cb:
+                break
+            await asyncio.sleep(0.01)
+        assert captured_cb
+        cb = captured_cb[0]
+
+        # Hold frame 1 of gradual speech onset in _barge_preroll (_hits == 1)
+        quiet = _to_i16(_synth_voice(1024, 16000, seed=142, f0=112.0, rms_target=0.05))
+        cb(quiet, 1024, None, None)
+        assert len(live._barge_preroll) == 1
+        assert live._echo_guard._hits == 1
+
+        # Muting clears _barge_preroll AND resets _EchoGuard turn gates
+        live.ui.muted = True
+        cb(_to_i16(np.zeros(1024)), 1024, None, None)
+        assert len(live._barge_preroll) == 0
+        assert live._echo_guard._hits == 0 and live._echo_guard._hangover == 0
+
+        # Repopulate gates, then cancel _listen_audio -> finally clears cleanly
+        live.ui.muted = False
+        cb(quiet, 1024, None, None)
+        assert len(live._barge_preroll) == 1
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert len(live._barge_preroll) == 0
+        assert live._last_barge_flush_preroll is False
+        assert live._echo_guard._hits == 0
+
+        # Session reset clears render reference and remainder buffer
+        live._echo_guard.push_render_pcm(b"\x01\x00\x02\x00")
+        live._echo_guard.reset_session()
+        assert live._echo_guard.has_active_reference() is False
+        assert live._echo_guard._render_rem.size == 0
+
+    asyncio.run(scenario())
+
+
+def test_play_audio_shutdown_aborts_clears_reference_and_always_closes_stream(monkeypatch):
+    """_play_audio finally aborts, clears _EchoGuard reference, and always closes stream."""
+    events = []
+
+    class BrokenStream:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            events.append("start")
+
+        def write(self, _chunk):
+            events.append("write")
+
+        def abort(self):
+            events.append("abort_err")
+            raise RuntimeError("paInternalError")
+
+        def stop(self):
+            events.append("stop_err")
+            raise RuntimeError("paDeviceUnavailable")
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(main, "sd", NS(RawOutputStream=BrokenStream))
+
+    async def scenario():
+        live = _live()
+        live.audio_in_queue = asyncio.Queue()
+        task = asyncio.create_task(live._play_audio())
+        live.audio_in_queue.put_nowait(_to_i16(_synth_voice(960, 24000, seed=151)).tobytes())
+        for _ in range(50):
+            if "write" in events:
+                break
+            await asyncio.sleep(0.01)
+        assert live._echo_guard.has_active_reference() is True
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert live._echo_guard.has_active_reference() is False
+        assert "abort_err" in events and "stop_err" in events and events[-1] == "close"
+
+    asyncio.run(scenario())
+
+
