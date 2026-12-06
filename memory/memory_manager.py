@@ -165,15 +165,18 @@ def prune_memory(memory: dict, cap: int = 40) -> None:
         print(f"[Memory] ✂️ Pruned {cat_name}: kept {cap} most recent entries")
 
 
-def should_extract_memory(user_text: str, assistant_text: str, api_key: str) -> bool:
-    """
-    Stage 1: Hızlı YES/NO kontrolü.
-    Öncekinden daha geniş kriterler — favori şeyler, projeler, arkadaşlar da dahil.
+def should_extract_memory(
+    user_text: str,
+    assistant_text: str,
+    api_key: str | None = None,
+) -> bool:
+    """Stage 1: quick YES/NO extraction check via the shared Gemini manager.
+
+    ``api_key`` remains optional for older callers; credential selection and
+    failover are intentionally centralized in ``api_keys.generate_with_retry``.
     """
     try:
-        from google import genai
-
-        client = genai.Client(api_key=api_key)
+        from api_keys import generate_with_retry
 
         # Her iki tarafı da gönder — Friday'nin söyledikleri de bilgi içerebilir
         combined = f"User: {user_text[:300]}\nFriday: {assistant_text[:200]}"
@@ -189,24 +192,26 @@ def should_extract_memory(user_text: str, assistant_text: str, api_key: str) -> 
             "Reply only YES or NO.\n\nConversation:\n"
             f"{combined}"
         )
-        check = client.models.generate_content(
-            model=MODEL_FLASH_LITE,
-            contents=prompt,
-        )
+        check = generate_with_retry(model=MODEL_FLASH_LITE, contents=prompt)
         return "YES" in (check.text or "").upper()
     except Exception as e:
-        print(f"[Memory] ⚠️ Stage1 check failed: {e}")
+        from api_keys import safe_error_message
+        print(f"[Memory] ⚠️ Stage1 check failed: {safe_error_message(e)}")
         return False
 
 
-def extract_memory(user_text: str, assistant_text: str, api_key: str) -> dict:
-    """
-    Stage 2: Detaylı çıkarım. Her iki tarafı da analiz eder.
+def extract_memory(
+    user_text: str,
+    assistant_text: str,
+    api_key: str | None = None,
+) -> dict:
+    """Stage 2: detailed extraction through the shared Gemini manager.
+
+    ``api_key`` remains optional for compatibility; it is never logged or used
+    to construct a second unmanaged SDK client.
     """
     try:
-        from google import genai
-
-        client = genai.Client(api_key=api_key)
+        from api_keys import generate_with_retry
 
         combined = f"User: {user_text[:500]}\nFriday: {assistant_text[:300]}"
 
@@ -240,10 +245,7 @@ def extract_memory(user_text: str, assistant_text: str, api_key: str) -> dict:
             f"Conversation:\n{combined}\n\nJSON:"
         )
 
-        resp = client.models.generate_content(
-            model=MODEL_FLASH_LITE,
-            contents=prompt,
-        )
+        resp = generate_with_retry(model=MODEL_FLASH_LITE, contents=prompt)
         raw = (resp.text or "").strip()
 
         import re
@@ -256,8 +258,8 @@ def extract_memory(user_text: str, assistant_text: str, api_key: str) -> dict:
     except json.JSONDecodeError:
         return {}
     except Exception as e:
-        if "429" not in str(e):
-            print(f"[Memory] ⚠️ Extract failed: {e}")
+        from api_keys import safe_error_message
+        print(f"[Memory] ⚠️ Extract failed: {safe_error_message(e)}")
         return {}
 
 

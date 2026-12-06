@@ -149,6 +149,7 @@ def test_api_keys_rotation_and_cooldown(tmp_path, monkeypatch):
     cfg = tmp_path / "api_keys.json"
     cfg.write_text(json.dumps({"gemini_api_keys": ["AIzaKey1", "AIzaKey2", "AIzaKey3"]}), encoding="utf-8")
     monkeypatch.setattr(api_keys, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(api_keys, "STATE_PATH", tmp_path / "api_key_state.json")
 
     k1 = api_keys.next_key()
     assert k1 in {"AIzaKey1", "AIzaKey2", "AIzaKey3"}
@@ -191,8 +192,8 @@ def test_logger_log_tool_redacts_nested_secrets(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def gemini_client(monkeypatch):
-    """An entirely offline SDK stub, independent of installed google packages."""
+def gemini_client(monkeypatch, tmp_path):
+    """Offline SDK stub with synthetic keys and isolated health-state storage."""
     google = types.ModuleType("google")
     genai = types.ModuleType("google.genai")
     sdk_types = types.ModuleType("google.genai.types")
@@ -207,10 +208,14 @@ def gemini_client(monkeypatch):
     monkeypatch.setitem(sys.modules, "google", google)
     monkeypatch.setitem(sys.modules, "google.genai", genai)
     monkeypatch.setitem(sys.modules, "google.genai.types", sdk_types)
-    monkeypatch.setattr(api_keys, "get_all_keys", lambda: ["key1", "key2"])
+    monkeypatch.setattr(api_keys, "STATE_PATH", tmp_path / "api_key_state.json")
+    monkeypatch.setattr(api_keys, "CONFIG_PATH", tmp_path / "api_keys.json")
+    api_keys._reset_runtime_state()
+    monkeypatch.setattr(api_keys, "_read_key_configuration", lambda: (["key1", "key2"], {}, False))
     monkeypatch.setattr(api_keys.time, "sleep", lambda _: None)
     monkeypatch.delenv("FRIDAY_GEMINI_TIMEOUT_MS", raising=False)
-    return genai.Client
+    yield genai.Client
+    api_keys._reset_runtime_state()
 
 
 def test_gemini_http_timeout_options(gemini_client, monkeypatch):
@@ -231,18 +236,25 @@ def test_gemini_overload_falls_back(gemini_client):
     from config.models import MODEL_FLASH, MODEL_FLASH_LITE
     generate = gemini_client.return_value.models.generate_content
     result = object()
-    generate.side_effect = [RuntimeError("503 UNAVAILABLE"), RuntimeError("503 UNAVAILABLE"), result]
-    assert api_keys.generate_with_retry(MODEL_FLASH, "hi") is result
+    generate.side_effect = [RuntimeError("503 model overloaded"), RuntimeError("503 model overloaded"), result]
+    assert api_keys.generate_with_retry(
+        MODEL_FLASH, "hi", fallback_model=MODEL_FLASH_LITE,
+    ) is result
     assert [c.kwargs["model"] for c in generate.call_args_list] == [MODEL_FLASH, MODEL_FLASH, MODEL_FLASH_LITE]
 
 
-@pytest.mark.parametrize("error", ["400 bad request", "403 unavailable permission denied"])
-def test_gemini_non_transient_does_not_fallback(gemini_client, error):
+@pytest.mark.parametrize(
+    "error,expected_category",
+    [("400 bad request", "invalid_request"),
+     ("403 unavailable permission denied", "project_permission")],
+)
+def test_gemini_non_transient_does_not_fallback(gemini_client, error, expected_category):
     from config.models import MODEL_FLASH
     generate = gemini_client.return_value.models.generate_content
     generate.side_effect = RuntimeError(error)
-    with pytest.raises(RuntimeError, match=error):
+    with pytest.raises(api_keys.GeminiRequestError) as raised:
         api_keys.generate_with_retry(MODEL_FLASH, "hi")
+    assert raised.value.category == expected_category
     assert generate.call_count == 1
 
 
@@ -250,20 +262,22 @@ def test_gemini_fallback_can_be_disabled(gemini_client):
     from config.models import MODEL_FLASH
     generate = gemini_client.return_value.models.generate_content
     generate.side_effect = RuntimeError("503 UNAVAILABLE")
-    with pytest.raises(RuntimeError, match="503"):
+    with pytest.raises(api_keys.GeminiRequestError) as raised:
         api_keys.generate_with_retry(MODEL_FLASH, "hi", fallback_model=None)
+    assert raised.value.category == "provider_unavailable"
     assert generate.call_count == 2
     assert all(c.kwargs["model"] == MODEL_FLASH for c in generate.call_args_list)
 
 
-def test_gemini_quota_rotates_without_overload_fallback(gemini_client, monkeypatch):
+def test_gemini_quota_does_not_rotate_shared_unknown_domain(gemini_client, monkeypatch):
     from config.models import MODEL_FLASH
     marked = []
     monkeypatch.setattr(api_keys, "mark_exhausted", marked.append)
     generate = gemini_client.return_value.models.generate_content
-    result = object()
-    generate.side_effect = [RuntimeError("429 RESOURCE_EXHAUSTED"), result]
-    assert api_keys.generate_with_retry(MODEL_FLASH, "hi") is result
-    assert marked == ["key1"]
-    assert [c.kwargs["api_key"] for c in gemini_client.call_args_list] == ["key1", "key2"]
-    assert all(c.kwargs["model"] == MODEL_FLASH for c in generate.call_args_list)
+    generate.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+    with pytest.raises(api_keys.GeminiRequestError) as raised:
+        api_keys.generate_with_retry(MODEL_FLASH, "hi")
+    assert raised.value.category == "rate_limited"
+    assert marked == []
+    assert [c.kwargs["api_key"] for c in gemini_client.call_args_list] == ["key1"]
+    assert generate.call_count == 1
