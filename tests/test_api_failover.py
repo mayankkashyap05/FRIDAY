@@ -1879,6 +1879,11 @@ def _fake_live_instance(main_module):
     live._send_lock = None
     live._ready = False
     live._background_tasks = set()
+    # Interruption lifecycle fields owned by __init__; run()'s teardown
+    # resets them, so the bare instance must carry them too.
+    live._pending_background_tools = {}
+    live._intake_quarantined = False
+    live._interrupted_turn_pending = False
     live._wake_mode_active = False
     live._awake = True
     live._maybe_autostart_wake_word = lambda: None

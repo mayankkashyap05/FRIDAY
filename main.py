@@ -94,6 +94,25 @@ WAKE_IDLE_TICK_S = 0.5
 WAKE_STANDBY_GRACE_S = 1.5
 MIC_ACTIVITY_RMS = 0.01       # ~327 int16: above room noise, below speech
 
+# ── Voice barge-in gate (mic frames captured while FRIDAY is speaking) ──────
+# The Live API can only cut off its own speech (default ActivityHandling
+# START_OF_ACTIVITY_INTERRUPTS) when server-side VAD can *hear* the user, so
+# frames must reach the session during playback. These settings keep the
+# assistant's own acoustic echo out of that path: for the first
+# BARGE_IN_ADAPT_S of a response nothing is forwarded while a rolling
+# reference learns the mic envelope; afterwards a frame must sound like user
+# speech (>= BARGE_IN_RMS) and clearly exceed that echo reference.
+BARGE_IN_RMS = 0.02           # normalised RMS floor for user speech
+BARGE_IN_ECHO_FACTOR = 1.5    # speech must exceed the echo reference by 50%
+BARGE_IN_ADAPT_S = 0.6        # echo-learning window at response start
+BARGE_IN_ECHO_ALPHA = 0.25    # per-frame EMA smoothing (64 ms frames)
+
+# After the provider reports `interrupted`, audio belonging to the cancelled
+# turn may still be in flight. Incoming audio is discarded until that turn's
+# `turn_complete` arrives, or this ceiling elapses — whichever comes first —
+# so a missing provider event can never mute the session permanently.
+INTERRUPT_STALE_AUDIO_GUARD_S = 2.0
+
 
 _WAKE_ACTIVE_CHECK = None
 
@@ -1606,6 +1625,24 @@ class FridayLive:
         self._sched_lock    = threading.Lock()
         # Strong refs for fire-and-forget tool tasks (see _receive_audio).
         self._background_tasks: set[asyncio.Task] = set()
+        # Provider call ID -> background task, so a Live tool_call_cancellation
+        # can drop a call that has not started instead of executing it late.
+        self._pending_background_tools: dict[str, asyncio.Task] = {}
+
+        # Voice barge-in gate state. Written by set_speaking (event-loop tasks)
+        # and read/adapted by the PortAudio callback thread; guarded by its own
+        # short-held lock that is never nested with _speaking_lock.
+        self._barge_lock = threading.Lock()
+        self._echo_ref = 0.0
+        self._speech_started_at = 0.0
+
+        # Interruption lifecycle. Mutated only by the receive task: once the
+        # provider reports `interrupted`, obsolete playback is invalidated and
+        # audio of the cancelled turn is quarantined until its turn_complete.
+        self._intake_quarantined = False
+        self._interrupted_turn_pending = False
+        self._interruption_at = 0.0
+        self._playback_epoch = 0
 
         # Wake-word standby state. Kept separate from ``ui.muted`` so an
         # explicit mute never turns into "asleep" and vice versa.
@@ -1977,6 +2014,12 @@ class FridayLive:
             was = self._is_speaking
             self._is_speaking = value
         if value:
+            if not was:
+                # Fresh response: restart the echo-learning window before the
+                # barge-in gate may forward mic frames again.
+                with self._barge_lock:
+                    self._echo_ref = 0.0
+                    self._speech_started_at = time.monotonic()
             self._set_phase(PHASE_SPEAKING)
         elif was:
             self.ui._dispatch(self.ui.bridge.setAmplitude, 0.0)
@@ -2745,10 +2788,17 @@ class FridayLive:
             # the local detector keeps listening while the Gemini mic path is
             # completely closed (zero room chatter reaches the session).
             awake_for_mic = not self._wake_mode_active or self._awake
-            if (not assistant_speaking and not self.ui.muted and not recording
-                    and awake_for_mic):
-                data = indata.tobytes()
-                loop.call_soon_threadsafe(self._safe_put_mic, data)
+            if (not self.ui.muted and not recording and awake_for_mic):
+                if not assistant_speaking:
+                    forward = True
+                else:
+                    # Barge-in: while FRIDAY is speaking, only frames that
+                    # sound like user speech (and clearly exceed the recent
+                    # acoustic echo) reach the provider's server-side VAD.
+                    forward = self._barge_in_passes(indata)
+                if forward:
+                    data = indata.tobytes()
+                    loop.call_soon_threadsafe(self._safe_put_mic, data)
 
             # Voice reactivity: feed live mic energy to the Siri orb so the
             # ribbons respond to the user's voice in real time. Kept cheap and
@@ -2801,6 +2851,133 @@ class FridayLive:
         except asyncio.QueueFull:
             pass
 
+    def _barge_in_passes(self, indata) -> bool:
+        """Echo-aware decision for one mic frame captured during playback.
+
+        Runs on the PortAudio callback thread. A frame is forwarded only when
+        it looks like user speech rather than the assistant's own echo:
+
+        * During the first ``BARGE_IN_ADAPT_S`` of a response nothing is
+          forwarded while a rolling reference learns the mic envelope — that
+          window covers the start of a reply, when echo coupling is highest
+          and the reference is still unset.
+        * Afterwards the frame must reach ``BARGE_IN_RMS`` *and* exceed
+          ``BARGE_IN_ECHO_FACTOR`` times the learned reference. Echo-only
+          input therefore stays blocked while genuine speech opens the path
+          so the provider's server-side VAD can trigger its default
+          ``START_OF_ACTIVITY_INTERRUPTS`` behaviour.
+
+        Sub-threshold frames keep adapting the reference (they are the echo
+        and noise population); qualifying frames never raise it, so a long
+        utterance cannot push its own threshold above itself.
+        """
+        if np is None:
+            return False
+        try:
+            if indata is None or getattr(indata, "size", 0) == 0:
+                return False
+            rms = (float(np.sqrt(np.mean(np.square(
+                indata.astype(np.float32))))) / 32768.0)
+        except Exception:
+            return False
+        if not np.isfinite(rms):
+            # Defensive: NaN from malformed driver data must never compare
+            # False against the floor (NaN comparisons are always False)
+            # and slip an unusable frame into the Live stream.
+            return False
+        now = time.monotonic()
+        with self._barge_lock:
+            if now - self._speech_started_at < BARGE_IN_ADAPT_S:
+                self._echo_ref += BARGE_IN_ECHO_ALPHA * (rms - self._echo_ref)
+                return False
+            floor = max(BARGE_IN_RMS, BARGE_IN_ECHO_FACTOR * self._echo_ref)
+            if rms < floor:
+                self._echo_ref += BARGE_IN_ECHO_ALPHA * (rms - self._echo_ref)
+                return False
+            return True
+
+    def _is_intake_quarantined(self) -> bool:
+        """True while audio of the interrupted turn must be dropped.
+
+        The quarantine ends at the cancelled turn's ``turn_complete`` (the
+        documented ``interrupted > turn_complete`` sequence) or, if that event
+        never arrives, after ``INTERRUPT_STALE_AUDIO_GUARD_S`` so a missing
+        provider event cannot mute subsequent responses. The expiry side
+        effect also forgets the pending completion, because the event it was
+        waiting for is no longer trustworthy.
+        """
+        if not self._intake_quarantined:
+            return False
+        if time.monotonic() - self._interruption_at > INTERRUPT_STALE_AUDIO_GUARD_S:
+            self._intake_quarantined = False
+            self._interrupted_turn_pending = False
+            return False
+        return True
+
+    def _accept_interruption(self) -> None:
+        """Invalidate everything that belongs to an interrupted response.
+
+        The single local interruption lifecycle: called from the receive task
+        when the provider reports ``server_content.interrupted`` — the
+        documented signal to stop playback and empty the queue. It bumps the
+        playback epoch (so a chunk dequeued but not yet written is dropped),
+        flushes queued audio, releases the speaking flag (which re-opens the
+        mic gate) and quarantines late audio of the cancelled turn. Idempotent
+        and fully synchronous: it never touches the Live session, the mic
+        queue or the wake state, so repeated interruptions cannot leak
+        resources and the next response starts from a clean slate.
+        """
+        self._playback_epoch += 1
+        self._intake_quarantined = True
+        self._interrupted_turn_pending = True
+        self._interruption_at = time.monotonic()
+        self._turn_complete = False
+        dropped = 0
+        queue = self.audio_in_queue
+        if queue is not None:
+            try:
+                while True:
+                    queue.get_nowait()
+                    dropped += 1
+            except asyncio.QueueEmpty:
+                pass
+            except Exception:
+                pass
+        try:
+            self.set_speaking(False)
+        except Exception:
+            pass
+        print(f"[FRIDAY] ⏹ Interruption accepted — "
+              f"dropped {dropped} queued audio chunk(s)")
+
+    def _cancel_background_tool_calls(self, ids) -> None:
+        """Honour a provider ``tool_call_cancellation`` (interruption discard).
+
+        On interruption the server discards pending function calls and lists
+        their IDs. A background task that has not started is cancelled before
+        it can execute; one already inside its worker thread is cancelled at
+        its next await, so its result is never sent into the discarded turn or
+        replayed. IDs are also recorded in the bounded duplicate cache: a
+        cancelled call must never be dispatched again if re-delivered. Inline
+        calls have already run by the time cancellation is observable (the
+        receive loop serialises them) and are intentionally left alone —
+        completed side effects are never replayed.
+        """
+        handled = False
+        for call_id in ids or ():
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            if call_id not in self._seen_tool_call_ids:
+                self._seen_tool_call_ids[call_id] = self._session_generation
+                if len(self._seen_tool_call_ids) > 512:
+                    self._seen_tool_call_ids.popitem(last=False)
+            task = self._pending_background_tools.pop(call_id, None)
+            if task is not None and not task.done():
+                task.cancel()
+                handled = True
+        if handled:
+            print("[FRIDAY] ⛔ provider cancelled pending background tool call(s)")
+
     async def _watch_speaking(self):
         """Backstop for a "speaking" flag that nothing else released.
 
@@ -2832,22 +3009,40 @@ class FridayLive:
 
     async def _receive_audio(self):
         print("[FRIDAY] 👂 Recv started")
+        # A fresh receive loop belongs to a fresh session: a quarantine left
+        # by the previous session must never mute its successor.
+        self._intake_quarantined = False
+        self._interrupted_turn_pending = False
         out_buf, in_buf = [], []
         input_approval_handled = False
 
         try:
             while True:
                 async for response in self.session.receive():
+                    sc = response.server_content
 
-                    if response.data and not getattr(self.ui, "silent_mode", False):
+                    # Official Live contract: when the model generation is
+                    # interrupted, stop playback and empty the playback queue.
+                    # Checked before the data branch so a message carrying
+                    # both fields can never retain obsolete audio.
+                    if sc is not None and getattr(sc, "interrupted", False):
+                        self._accept_interruption()
+
+                    if (response.data
+                            and not getattr(self.ui, "silent_mode", False)
+                            and not self._is_intake_quarantined()):
                         self.audio_in_queue.put_nowait(response.data)
 
-                    if response.server_content:
-                        sc = response.server_content
+                    if sc:
 
                         if sc.output_transcription and sc.output_transcription.text:
                             self._note_activity()
-                            if not getattr(self.ui, "silent_mode", False):
+                            # Transcription ordering relative to `interrupted`
+                            # is not guaranteed: never re-raise the speaking
+                            # flag for the cancelled turn (that would close
+                            # the mic gate the interruption just reopened).
+                            if (not getattr(self.ui, "silent_mode", False)
+                                    and not self._is_intake_quarantined()):
                                 self.set_speaking(True)
                             txt = sc.output_transcription.text.strip()
                             if txt:
@@ -2863,7 +3058,15 @@ class FridayLive:
 
                         if sc.turn_complete:
                             self._note_activity()
-                            self._turn_complete = True
+                            if self._interrupted_turn_pending:
+                                # This completes the *cancelled* turn: the
+                                # playback release flag belongs to the real
+                                # end of speech only, and the queue was
+                                # already flushed at acceptance.
+                                self._interrupted_turn_pending = False
+                                self._intake_quarantined = False
+                            else:
+                                self._turn_complete = True
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
@@ -2936,7 +3139,22 @@ class FridayLive:
                             )
                             self._background_tasks.add(task)
                             task.add_done_callback(self._background_tasks.discard)
+                            call_id = getattr(fc, "id", None)
+                            if isinstance(call_id, str) and call_id:
+                                self._pending_background_tools[call_id] = task
+                                task.add_done_callback(
+                                    lambda _t, cid=call_id:
+                                        self._pending_background_tools.pop(cid, None)
+                                )
                         # ── Boş turn YOK — bu "Anladım." sorununu yaratıyordu ──
+
+                    # Interruption discards pending provider tool calls; honour
+                    # the cancellation before anything else can dispatch them.
+                    cancellation = getattr(response, "tool_call_cancellation", None)
+                    if cancellation is not None:
+                        self._cancel_background_tool_calls(
+                            getattr(cancellation, "ids", None)
+                        )
 
         except asyncio.CancelledError:
             raise
@@ -3067,6 +3285,11 @@ class FridayLive:
                         self.set_speaking(False)
                     continue
 
+                # Epoch captured when the chunk left the queue: an accepted
+                # interruption between dequeue and write makes it obsolete, so
+                # it must never reach the device (the flush cannot see it
+                # anymore).
+                epoch = self._playback_epoch
                 if getattr(self.ui, "silent_mode", False):
                     self.set_speaking(False)
                     continue
@@ -3081,6 +3304,10 @@ class FridayLive:
                         amp = 0.0
                     self._last_speaker_amp_ts = self._last_play_ts
                     self.ui._dispatch(self.ui.bridge.setAmplitude, amp)
+                if epoch != self._playback_epoch:
+                    # Interruption was accepted while this chunk was in the
+                    # dequeue→write window: drop it, never replay it.
+                    continue
                 await asyncio.to_thread(stream.write, chunk)
                 self._last_audio_write_ts = time.monotonic()
 
@@ -3269,6 +3496,11 @@ class FridayLive:
                 if pending_tasks:
                     await asyncio.gather(*pending_tasks, return_exceptions=True)
                 self._background_tasks.clear()
+                self._pending_background_tools.clear()
+                # The next session must start with a clean intake: no stale
+                # quarantine, no pending interrupted-turn bookkeeping.
+                self._intake_quarantined = False
+                self._interrupted_turn_pending = False
 
                 if client is not None and key_manager is not None:
                     await key_manager.close_async_client(client)
