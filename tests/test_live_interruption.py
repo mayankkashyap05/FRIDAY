@@ -1153,3 +1153,186 @@ def test_barge_in_diagnostics_and_concurrent_push_evaluate_safety():
     assert diag["frames_evaluated"] > 0
     assert diag["has_render"] is True
 
+
+def test_quarantine_retains_delayed_obsolete_audio_up_to_2s_guard(monkeypatch):
+    """Delayed stale chunks up to 2.0s after interruption remain quarantined."""
+    assert main.INTERRUPT_STALE_AUDIO_GUARD_S == pytest.approx(2.0)
+    live = _live()
+    live.audio_in_queue = asyncio.Queue()
+    clock = [100.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+
+    live._active_response_open = True
+    live._turn_already_completed = False
+    live._accept_interruption(quarantine=True)
+
+    clock[0] = 100.65
+    assert live._is_intake_quarantined() is True
+    clock[0] = 101.50
+    assert live._is_intake_quarantined() is True
+
+    clock[0] = 102.05
+    assert live._is_intake_quarantined() is False
+    assert live._interrupted_turn_pending is False
+
+
+def test_diffuse_echo_spike_with_high_r2_does_not_bypass_confirmation():
+    """Frames with r2 >= 0.50 never bypass 2-frame confirmation even when residual >= 0.08."""
+    live = _live()
+    guard = live._echo_guard
+    spk_24k = _synth_voice(24000, 24000, seed=123, f0=205.0, rms_target=0.25)
+    guard.push_render_samples_24k(spk_24k)
+
+    echo_16k = _echo_from_24k(spk_24k, delay_ms=80.0, gain=1.2, reverb=True)[8192:8192 + 1024]
+    usr_16k = _synth_voice(1024, 16000, seed=124, f0=112.0, rms_target=0.12)
+    mixed = (echo_16k * 2.0 + usr_16k).astype(np.float32)
+
+    fwd1, fl1, res1, r2_1 = guard.evaluate(mixed)
+    assert 0.50 <= r2_1 < 0.80
+    assert res1 >= main.BARGE_IN_IMMEDIATE_RMS
+    assert fwd1 is False and fl1 is False
+    assert guard._hits == 1
+
+    # Frame 2: pure echo (r2 >= 0.80) resets hits and keeps gate blocked
+    pure_echo = echo_16k.astype(np.float32)
+    fwd2, fl2, _res2, r2_2 = guard.evaluate(pure_echo)
+    assert r2_2 >= 0.80
+    assert fwd2 is False and fl2 is False
+    assert guard._hits == 0 and guard._hangover == 0
+
+
+def test_immediate_high_snr_speech_does_not_flush_prior_echo_preroll():
+    """Immediate 1-frame barge-in (prev_hits==0) must not flush stale echo preroll."""
+    live = _live()
+    guard = live._echo_guard
+    spk_24k = _synth_voice(24000, 24000, seed=131, f0=205.0, rms_target=0.20)
+    guard.push_render_samples_24k(spk_24k)
+
+    # Immediate shout with distinct user pitch (r2 < 0.50): forward=True, flush_pr=False
+    shout = _synth_voice(1024, 16000, seed=132, f0=112.0, rms_target=0.35)
+    fwd, flush_pr, _res, r2 = guard.evaluate(shout.astype(np.float32))
+    assert r2 < 0.50
+    assert fwd is True and flush_pr is False
+
+    # Gradual 2-frame onset (prev_hits 0->1->2): frame 2 flushes preroll
+    guard.reset_turn_gates()
+    quiet = _synth_voice(1024, 16000, seed=133, f0=112.0, rms_target=0.05)
+    fwd_a, fl_a, _, _ = guard.evaluate(quiet.astype(np.float32))
+    fwd_b, fl_b, _, _ = guard.evaluate(quiet.astype(np.float32))
+    assert (fwd_a, fl_a) == (False, False)
+    assert (fwd_b, fl_b) == (True, True)
+
+
+def test_mute_and_listen_shutdown_clear_preroll_and_turn_gates(monkeypatch):
+    """Muting or shutting down _listen_audio clears pre-roll, gates, and session state."""
+    captured_cb = []
+    stream_closed = threading.Event()
+
+    class FakeInputStream:
+        def __init__(self, **kwargs):
+            captured_cb.append(kwargs["callback"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            stream_closed.set()
+
+    monkeypatch.setattr(main, "sd", NS(InputStream=FakeInputStream))
+
+    async def scenario():
+        live = _live()
+        live.out_queue = asyncio.Queue(maxsize=64)
+        live.set_speaking(True)
+        live._echo_guard.push_render_pcm(_to_i16(_synth_voice(960, 24000, seed=141, f0=205.0, rms_target=0.14)).tobytes())
+
+        task = asyncio.create_task(live._listen_audio())
+        for _ in range(50):
+            if captured_cb:
+                break
+            await asyncio.sleep(0.01)
+        assert captured_cb
+        cb = captured_cb[0]
+
+        # Hold frame 1 of gradual speech onset in _barge_preroll (_hits == 1)
+        quiet = _to_i16(_synth_voice(1024, 16000, seed=142, f0=112.0, rms_target=0.05))
+        cb(quiet, 1024, None, None)
+        assert len(live._barge_preroll) == 1
+        assert live._echo_guard._hits == 1
+
+        # Muting clears _barge_preroll AND resets _EchoGuard turn gates
+        live.ui.muted = True
+        cb(_to_i16(np.zeros(1024)), 1024, None, None)
+        assert len(live._barge_preroll) == 0
+        assert live._echo_guard._hits == 0 and live._echo_guard._hangover == 0
+
+        # Repopulate gates, then cancel _listen_audio -> finally clears cleanly
+        live.ui.muted = False
+        cb(quiet, 1024, None, None)
+        assert len(live._barge_preroll) == 1
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert len(live._barge_preroll) == 0
+        assert live._last_barge_flush_preroll is False
+        assert live._echo_guard._hits == 0
+
+        # Session reset clears render reference and remainder buffer
+        live._echo_guard.push_render_pcm(b"\x01\x00\x02\x00")
+        live._echo_guard.reset_session()
+        assert live._echo_guard.has_active_reference() is False
+        assert live._echo_guard._render_rem.size == 0
+
+    asyncio.run(scenario())
+
+
+def test_play_audio_shutdown_aborts_clears_reference_and_always_closes_stream(monkeypatch):
+    """_play_audio finally aborts, clears _EchoGuard reference, and always closes stream."""
+    events = []
+
+    class BrokenStream:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            events.append("start")
+
+        def write(self, _chunk):
+            events.append("write")
+
+        def abort(self):
+            events.append("abort_err")
+            raise RuntimeError("paInternalError")
+
+        def stop(self):
+            events.append("stop_err")
+            raise RuntimeError("paDeviceUnavailable")
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(main, "sd", NS(RawOutputStream=BrokenStream))
+
+    async def scenario():
+        live = _live()
+        live.audio_in_queue = asyncio.Queue()
+        task = asyncio.create_task(live._play_audio())
+        live.audio_in_queue.put_nowait(_to_i16(_synth_voice(960, 24000, seed=151)).tobytes())
+        for _ in range(50):
+            if "write" in events:
+                break
+            await asyncio.sleep(0.01)
+        assert live._echo_guard.has_active_reference() is True
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert live._echo_guard.has_active_reference() is False
+        assert "abort_err" in events and "stop_err" in events and events[-1] == "close"
+
+    asyncio.run(scenario())
+
+

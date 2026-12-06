@@ -117,7 +117,7 @@ BARGE_IN_REF_ACTIVE_TTL_S = 0.85
 # turn may still be in flight. Incoming audio is discarded until that turn's
 # `turn_complete` arrives, or this ceiling elapses — whichever comes first —
 # so a missing provider event can never mute the session permanently.
-INTERRUPT_STALE_AUDIO_GUARD_S = 0.6
+INTERRUPT_STALE_AUDIO_GUARD_S = 2.0
 
 
 _WAKE_ACTIVE_CHECK = None
@@ -297,14 +297,17 @@ def _abort_or_stop_stream(stream) -> bool:
         try:
             abort_fn()
             return True
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"[Audio] ⚠️ stream.abort failed ({type(exc).__name__}); "
+                "falling back to stop()"
+            )
     stop_fn = getattr(stream, "stop", None)
     if callable(stop_fn):
         try:
             stop_fn()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Audio] ⚠️ stream.stop failed ({type(exc).__name__})")
     return False
 
 
@@ -347,6 +350,24 @@ class _EchoGuard:
             self._hits = 0
             self._hangover = 0
 
+    def reset_reference(self) -> None:
+        with self._lock:
+            if self._ref_ring is not None:
+                self._ref_ring.fill(0.0)
+            if self._render_rem is not None:
+                self._render_rem = np.zeros(0, dtype=np.float32)
+            self._has_render = False
+            self._last_render_ts = 0.0
+            self._hits = 0
+            self._hangover = 0
+
+    def reset_session(self) -> None:
+        self.reset_reference()
+        with self._lock:
+            self._noise_floor = 0.004
+            self.last_res_est = 0.0
+            self.last_r2 = 0.0
+
     def has_active_reference(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
         with self._lock:
@@ -364,20 +385,20 @@ class _EchoGuard:
     def push_render_samples_24k(self, samples_24k) -> None:
         if np is None or self._ref_ring is None or samples_24k is None or len(samples_24k) == 0:
             return
-        if self._render_rem is not None and self._render_rem.size:
-            combined = np.concatenate((self._render_rem, samples_24k))
-        else:
-            combined = samples_24k
-        n3 = (len(combined) // 3) * 3
-        rem = len(combined) - n3
-        if n3 == 0:
-            self._render_rem = combined.astype(np.float32, copy=True)
-            return
-        self._render_rem = combined[n3:].astype(np.float32, copy=True) if rem else np.zeros(0, dtype=np.float32)
-        dec = combined[:n3].reshape(-1, 3).mean(axis=1).astype(np.float32)
-        k = len(dec)
         now = time.monotonic()
         with self._lock:
+            if self._render_rem is not None and self._render_rem.size:
+                combined = np.concatenate((self._render_rem, samples_24k))
+            else:
+                combined = samples_24k
+            n3 = (len(combined) // 3) * 3
+            rem = len(combined) - n3
+            if n3 == 0:
+                self._render_rem = combined.astype(np.float32, copy=True)
+                return
+            self._render_rem = combined[n3:].astype(np.float32, copy=True) if rem else np.zeros(0, dtype=np.float32)
+            dec = combined[:n3].reshape(-1, 3).mean(axis=1).astype(np.float32)
+            k = len(dec)
             if k >= self.REF_LEN_8K:
                 self._ref_ring[:] = dec[-self.REF_LEN_8K:]
             else:
@@ -494,15 +515,16 @@ class _EchoGuard:
                 self._noise_floor += 0.04 * (min(mic_rms, res_est) - self._noise_floor)
             if speech_like:
                 was_passing = (self._hits >= 2) or (self._hangover > 0)
-                if res_est >= BARGE_IN_IMMEDIATE_RMS:
+                prev_hits = self._hits
+                if res_est >= BARGE_IN_IMMEDIATE_RMS and r2_best < 0.50:
                     self._hits = 2
                     self._hangover = 3
-                    flush_pr = not was_passing
+                    flush_pr = (not was_passing) and (prev_hits >= 1)
                 else:
                     self._hits += 1
                     if self._hits >= 2:
                         self._hangover = 3
-                        flush_pr = not was_passing
+                        flush_pr = (not was_passing) and (prev_hits >= 1)
                     else:
                         self.echo_blocked += 1
                         return False, False, res_est, r2_best
@@ -3055,6 +3077,7 @@ class FridayLive:
             if (not self.ui.muted and not recording and awake_for_mic):
                 if not assistant_speaking:
                     self._barge_preroll.clear()
+                    self._last_barge_flush_preroll = False
                     forward = True
                 else:
                     # Barge-in: while FRIDAY is speaking, only frames that
@@ -3077,6 +3100,8 @@ class FridayLive:
                     loop.call_soon_threadsafe(self._safe_put_mic, data)
             else:
                 self._barge_preroll.clear()
+                self._last_barge_flush_preroll = False
+                self._echo_guard.reset_turn_gates()
 
             # Voice reactivity: feed live mic energy to the Siri orb so the
             # ribbons respond to the user's voice in real time. Kept cheap and
@@ -3101,27 +3126,32 @@ class FridayLive:
                 self._last_mic_amp_ts = now
                 self.ui._dispatch(self.ui.bridge.setAmplitude, amp)
 
-        if sd is None:
-            print("[FRIDAY] ⚠️ sounddevice not available — mic disabled")
-            while True:
-                await asyncio.sleep(3600)
-
         try:
-            with sd.InputStream(
-                samplerate=SEND_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-                callback=callback,
-            ):
-                print("[FRIDAY] 🎤 Mic stream open")
+            if sd is None:
+                print("[FRIDAY] ⚠️ sounddevice not available — mic disabled")
                 while True:
-                    await asyncio.sleep(0.1)
-        except Exception as e:
-            print(f"[FRIDAY] ⚠️ Microphone unavailable ({e}) — continuing in text mode")
-            self.ui.write_log(f"SYS: Mic unavailable ({str(e)[:60]}).")
-            while True:
-                await asyncio.sleep(3600)
+                    await asyncio.sleep(3600)
+
+            try:
+                with sd.InputStream(
+                    samplerate=SEND_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                    callback=callback,
+                ):
+                    print("[FRIDAY] 🎤 Mic stream open")
+                    while True:
+                        await asyncio.sleep(0.1)
+            except Exception as e:
+                print(f"[FRIDAY] ⚠️ Microphone unavailable ({e}) — continuing in text mode")
+                self.ui.write_log(f"SYS: Mic unavailable ({str(e)[:60]}).")
+                while True:
+                    await asyncio.sleep(3600)
+        finally:
+            self._barge_preroll.clear()
+            self._last_barge_flush_preroll = False
+            self._echo_guard.reset_turn_gates()
 
     def _safe_put_mic(self, data):
         try:
@@ -3717,9 +3747,10 @@ class FridayLive:
                 self.set_speaking(False)
         finally:
             self.set_speaking(False)
+            self._echo_guard.reset_reference()
             if stream:
+                _abort_or_stop_stream(stream)
                 try:
-                    stream.stop()
                     stream.close()
                 except Exception:
                     pass
@@ -3782,6 +3813,13 @@ class FridayLive:
                     key_manager.report_api_success(lease)
                     connected_at = time.monotonic()
                     self._session_generation += 1
+                    self._echo_guard.reset_session()
+                    self._barge_preroll.clear()
+                    self._last_barge_flush_preroll = False
+                    self._turn_complete   = False
+                    with self._barge_lock:
+                        self._echo_ref = 0.0
+                        self._speech_started_at = 0.0
                     self.session        = session
                     self._loop          = asyncio.get_running_loop()
                     self._send_lock     = asyncio.Lock()
