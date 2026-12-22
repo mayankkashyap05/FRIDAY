@@ -159,8 +159,32 @@ def test_wake_clear_dataset_removes_only_clips(tmp_path):
     assert "Removed 1" in result and not clip.exists()
 
 
-def test_wake_matcher_import_is_lazy():
-    assert friday_wake._matcher._svc is None
+def test_wake_matcher_import_is_lazy(monkeypatch):
+    import builtins
+    import importlib.util
+
+    # The shared matcher may already be in use by another test. Execute a
+    # fresh module without replacing it or resetting its session state.
+    shared_service = friday_wake._matcher._svc
+    real_import = builtins.__import__
+    backend_imports = []
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if (name == "actions.wake_word" or
+                (name == "actions" and "wake_word" in (fromlist or ())) or
+                name.split(".")[0] in {"torch", "sounddevice", "onnxruntime", "openwakeword"}):
+            backend_imports.append(name)
+            raise AssertionError(f"Eager wake backend import: {name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    spec = importlib.util.spec_from_file_location("_friday_wake_lazy_test", friday_wake.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", guarded_import)
+        spec.loader.exec_module(fresh)
+    assert backend_imports == []
+    assert fresh._matcher._svc is None
+    assert friday_wake._matcher._svc is shared_service
     source = Path(friday_wake.__file__).read_text(encoding="utf-8")
     assert "best_state" in source and "_load_clips" in source
     assert "google.generativeai" not in source
