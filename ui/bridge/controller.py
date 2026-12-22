@@ -152,6 +152,7 @@ class UiController:
             'LISTENING': 'listening',
             'THINKING': 'working',
             'SPEAKING': 'speaking',
+            'WAKE_INTERRUPTING': 'listening',
             'MUTED': 'muted',
             'ERROR': 'error',
         }

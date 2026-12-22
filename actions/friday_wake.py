@@ -2065,12 +2065,14 @@ class _FridayEngine:
 
     def _get_service(self):
         if self._svc is None:
-            from actions.wake_word import WakeWordService
+            from actions.wake_word import WakeWordService, external_feed_enabled
             self._svc = WakeWordService(
                 model_file=MODEL_FILE,
                 phrase=current_phrase(),
                 models_dir=MODELS_DIR,
             )
+            if external_feed_enabled():
+                self._svc.enable_external_feed(True)
             self._configure_service(self._svc)
         return self._svc
 
@@ -2113,6 +2115,18 @@ class _FridayEngine:
 
     def set_cooldown(self, value) -> str:
         return self._get_service().set_cooldown(value)
+
+    def enable_external_feed(self, enabled: bool = True) -> None:
+        """Receive AEC-cleaned frames from FridayLive's single mic stream."""
+        self._get_service().enable_external_feed(enabled)
+
+    def feed_external(self, block) -> None:
+        """Forward one 16 kHz int16 frame into the local wake detector."""
+        self._get_service().feed_external(block)
+
+    def set_context(self, *, speaking: bool = False) -> None:
+        """Tighten threshold/cooldown during AI playback."""
+        self._get_service().set_context(speaking=speaking)
 
     def list_input_devices(self) -> str:
         return self._get_service().list_input_devices()

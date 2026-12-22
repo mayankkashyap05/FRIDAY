@@ -60,6 +60,11 @@ def _pyaudio():
         return None
 
 
+from config.audio import (BARGE_IN_MODES, DEFAULT_BARGE_IN_MODE,
+                          normalize_barge_in_mode,
+                          WAKE_INTERRUPT_THRESHOLD_DELTA,
+                          WAKE_INTERRUPT_COOLDOWN_S)
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = BASE_DIR / "models"
 MELSPEC_MODEL_FILE = "melspectrogram.onnx"
@@ -84,8 +89,56 @@ MAX_IDLE_TIMEOUT_S = 120.0
 # private service) and survive setup/reload/start/stop cycles.
 _ON_DETECT = None
 _ON_STATE_CHANGE = None
+#: When True the live session owns the single PortAudio capture stream and
+#: feeds AEC-cleaned PCM into the wake detector via ``feed_external``. Standalone
+#: CLI/setup live tests temporarily disable it so they can open their own mic.
+_EXTERNAL_FEED = False
 
 _OWW_INIT_LOCK = threading.Lock()
+
+
+def enable_external_feed(enabled: bool = True) -> None:
+    """Share FridayLive's single mic stream instead of opening a second one."""
+    global _EXTERNAL_FEED
+    _EXTERNAL_FEED = bool(enabled)
+
+
+def external_feed_enabled() -> bool:
+    return _EXTERNAL_FEED
+
+
+def get_barge_in_mode() -> str:
+    """Persisted barge-in policy (``wake_word`` | ``open_mic`` | ``disabled``)."""
+    path = MODELS_DIR / CONFIG_FILE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return DEFAULT_BARGE_IN_MODE
+    if not isinstance(data, dict):
+        return DEFAULT_BARGE_IN_MODE
+    return normalize_barge_in_mode(data.get("barge_in_mode"))
+
+
+def set_barge_in_mode(value) -> str:
+    """Persist a validated barge-in mode in ``models/wake_word.json``."""
+    mode = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if mode not in BARGE_IN_MODES:
+        return (f"Unknown barge-in mode '{value}', sir. "
+                f"Choose one of: {', '.join(BARGE_IN_MODES)}.")
+    path = MODELS_DIR / CONFIG_FILE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError, TypeError):
+        data = {}
+    data["barge_in_mode"] = mode
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        return f"Could not save barge-in mode: {exc}"
+    return f"Barge-in mode set to {mode}, sir."
 
 
 def resolve_feature_models(
@@ -249,10 +302,66 @@ class WakeWordService:
         self._paused = False
         self._device = None
         self._backend = ""
+        self._external_feed = False
+        self._speaking_context = False
+        self._base_threshold = self._threshold
         self._sync_persisted_config()
+        self._base_threshold = self._threshold
+
+    @property
+    def _effective_cooldown(self) -> float:
+        """Minimum post-trigger cooldown, raised only during AI playback."""
+        if self._speaking_context:
+            return max(self._cooldown_s, WAKE_INTERRUPT_COOLDOWN_S)
+        return self._cooldown_s
 
     def _resolve_models_dir(self) -> Path:
         return self._models_dir if self._models_dir is not None else MODELS_DIR
+
+    # -- shared single-stream capture (main.py owns the PortAudio device) -----
+
+    def enable_external_feed(self, enabled: bool = True) -> None:
+        """Do not open a second mic stream; accept frames via ``feed_external``.
+
+        Must be called before ``start()`` so the detector's thread never opens
+        a competing WASAPI capture client on Windows.
+        """
+        with self._lock:
+            self._external_feed = bool(enabled)
+
+    def feed_external(self, block) -> None:
+        """Feed an AEC-cleaned 16 kHz int16 frame from FridayLive's mic stream."""
+        if self._model is None or np is None:
+            return
+        with self._lock:
+            if not self._running or self._paused or not self._external_feed:
+                return
+        if not isinstance(block, np.ndarray):
+            try:
+                block = np.frombuffer(block, dtype=np.int16)
+            except (TypeError, ValueError):
+                return
+        self._feed(block)
+
+    def set_context(self, *, speaking: bool = False) -> None:
+        """Temporarily tighten threshold/cooldown while FRIDAY is playing audio.
+
+        Speaker bleed and FRIDAY saying its own name are the dominant false
+        triggers during playback, so the confidence floor rises slightly and
+        the post-trigger cooldown is at least ``WAKE_INTERRUPT_COOLDOWN_S``.
+        Leaving the context restores the user's configured values exactly.
+        """
+        with self._lock:
+            if speaking:
+                if not self._speaking_context:
+                    self._base_threshold = self._threshold
+                self._speaking_context = True
+                self._threshold = min(0.99, self._base_threshold + WAKE_INTERRUPT_THRESHOLD_DELTA)
+                self._hits = 0
+            elif self._speaking_context:
+                self._speaking_context = False
+                self._threshold = self._base_threshold
+                self._hits = 0
 
     def _sync_persisted_config(self) -> None:
         """Adopt calibrated threshold and custom phrase from wake_word.json."""
@@ -494,6 +603,9 @@ class WakeWordService:
             return "Please give a threshold between 0.1 and 0.99, sir."
         with self._lock:
             self._threshold = threshold
+            self._base_threshold = threshold
+            if self._speaking_context:
+                self._threshold = min(0.99, threshold + WAKE_INTERRUPT_THRESHOLD_DELTA)
             self._threshold_explicit = True
         return f"Wake word threshold set to {threshold:.2f}, sir."
 
@@ -509,6 +621,15 @@ class WakeWordService:
     # -- audio backends ------------------------------------------------------
 
     def _loop(self):
+        with self._lock:
+            external = self._external_feed or _EXTERNAL_FEED
+        if external:
+            # FridayLive's single InputStream feeds this service. Keep the
+            # thread alive as the lifecycle owner without touching the device.
+            self._backend = "external"
+            while self._running:
+                time.sleep(0.1)
+            return
         sd = _sd()
         if sd is not None:
             self._backend = "sounddevice"
@@ -634,7 +755,7 @@ class WakeWordService:
                 if score >= self._threshold:
                     self._hits += 1
                     ready = self._hits >= self._patience and \
-                        (time.monotonic() - self._last_trigger_ts) >= self._cooldown_s
+                        (time.monotonic() - self._last_trigger_ts) >= self._effective_cooldown
                 else:
                     self._hits = 0
                     ready = False
@@ -710,6 +831,8 @@ class WakeWordService:
                 "threshold": self._threshold,
                 "patience": self._patience,
                 "cooldown": self._cooldown_s,
+                "external_feed": self._external_feed or _EXTERNAL_FEED,
+                "barge_in_mode": get_barge_in_mode(),
                 "idle_timeout": get_idle_timeout(),
                 "detections": self._detections,
                 "last_score": round(self._last_score, 4),
@@ -1063,6 +1186,26 @@ def wake_word(
                          params.get("value")))
         return set_idle_timeout(raw)
 
+    if action in ("set_barge_in_mode", "barge_in_mode"):
+        raw = params.get("barge_in_mode", params.get("mode", params.get("value")))
+        if raw is None:
+            return f"Barge-in mode is {get_barge_in_mode()}, sir."
+        mode = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+        if mode not in BARGE_IN_MODES:
+            return (f"Unknown barge-in mode '{raw}', sir. "
+                    f"Choose one of: {', '.join(BARGE_IN_MODES)}.")
+        return set_barge_in_mode(mode)
+
+    if _EXTERNAL_FEED:
+        # A reload/setup may have replaced the service; propagate the shared
+        # capture contract before any start() call.
+        service_configure = getattr(_service, "enable_external_feed", None)
+        if callable(service_configure):
+            service_configure(True)
+        picked = getattr(_pick_engine()[1], "enable_external_feed", None)
+        if callable(picked):
+            picked(True)
+
     engine_name, engine = _pick_engine()
 
     def target():
@@ -1085,7 +1228,8 @@ def wake_word(
         return (
             f"Wake word is {state} ({detail['phrase']}, model {trained}). "
             f"Threshold {detail['threshold']:.2f}, cooldown {detail['cooldown']:.1f}s, "
-            f"idle {get_idle_timeout():.1f}s, backend {detail['backend']}."
+            f"idle {get_idle_timeout():.1f}s, barge-in {get_barge_in_mode()}, "
+            f"backend {detail['backend']}."
         )
     if action == "pause":
         return target().pause()
@@ -1103,8 +1247,8 @@ def wake_word(
 
     return (
         f"Unknown wake word action: {action}, sir. Use status | setup | start | stop | "
-        "sleep | standby | set_idle_timeout | record | train | test | list_clips | "
-        "reset | pause | resume | set_threshold | devices | diagnostics."
+        "sleep | standby | set_idle_timeout | set_barge_in_mode | record | train | test | "
+        "list_clips | reset | pause | resume | set_threshold | devices | diagnostics."
     )
 
 

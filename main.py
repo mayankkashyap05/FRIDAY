@@ -12,9 +12,13 @@ import traceback
 from pathlib import Path
 
 from logger import setup_logger, log, log_tool
-from config.audio import (AUDIO_END_GRACE_S, PLAYBACK_OUTPUT_LATENCY_S,
-                          PLAYBACK_SLICE_BYTES, SPEAKING_WATCHDOG_S,
-                          SPEAKING_WATCHDOG_TICK_S)
+from config.audio import (
+    AUDIO_END_GRACE_S, DEFAULT_BARGE_IN_MODE, DEFAULT_VOICE_PROFILES_PATH,
+    PLAYBACK_OUTPUT_LATENCY_S, PLAYBACK_SLICE_BYTES, POST_TTS_ECHO_GUARD_S,
+    SPEAKING_WATCHDOG_S, SPEAKING_WATCHDOG_TICK_S, STALE_PLAYBACK_DROP_S,
+    WAKE_INTERRUPT_COOLDOWN_S, WAKE_RING_MAX_SECONDS, WAKE_RING_SECONDS,
+    WAKE_TAIL_KEEP_S, WAKE_VOICE_IDENTITY_DEFAULT,
+)
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -78,7 +82,13 @@ CHUNK_SIZE          = 1024
 PHASE_IDLE, PHASE_LISTENING, PHASE_THINKING, PHASE_SPEAKING = (
     "idle", "listening", "thinking", "speaking"
 )
+#: Brief internal phase while a wake-word interrupt flushes the cancelled turn
+#: and replays the ring's post-wake audio; the UI shows LISTENING.
+PHASE_WAKE_INTERRUPTING = "wake_interrupting"
 MAX_ROLLING_CHARS = 16000
+
+#: 16 kHz int16 mono — bytes per second of raw mic PCM.
+WAKE_RING_BYTES_PER_S = SEND_SAMPLE_RATE * 2
 
 # Tools that legitimately hold the microphone for tens of seconds (wake-word
 # guided setup records, trains and activates in one call). They are dispatched
@@ -311,6 +321,72 @@ def _abort_or_stop_stream(stream) -> bool:
     return False
 
 
+class _WakeRingBuffer:
+    """Thread-safe rolling PCM ring for zero-clip wake→command handoff.
+
+    The PortAudio callback pushes every AEC-cleaned 16 kHz int16 frame here
+    (one continuous capture stream, never reopened on state change). When the
+    local wake detector fires, ``tail()`` atomically returns the most recent
+    ``seconds`` of audio — covering the tail of "Hey Friday" and the first
+    words of a command spoken in the same breath — so the Live API sender sees
+    an unbroken PCM stream from wake detection onward.
+    """
+
+    def __init__(self, max_seconds: float = WAKE_RING_SECONDS,
+                 bytes_per_second: int = WAKE_RING_BYTES_PER_S):
+        seconds = max(0.5, min(float(max_seconds), WAKE_RING_MAX_SECONDS))
+        self._max_bytes = max(1, int(round(seconds * bytes_per_second)))
+        self._frames: deque[bytes] = deque()
+        self._size = 0
+        self._lock = threading.Lock()
+
+    def push(self, data: bytes) -> None:
+        if not data:
+            return
+        with self._lock:
+            self._frames.append(bytes(data))
+            self._size += len(data)
+            while self._size > self._max_bytes and len(self._frames) > 1:
+                self._size -= len(self._frames.popleft())
+
+    def tail(self, seconds: float = WAKE_TAIL_KEEP_S) -> bytes:
+        """Return up to ``seconds`` of the newest PCM, in chronological order."""
+        limit = int(round(float(seconds) * WAKE_RING_BYTES_PER_S))
+        if limit <= 0:
+            return b""
+        with self._lock:
+            chunks = []
+            total = 0
+            for frame in reversed(self._frames):
+                chunks.append(frame)
+                total += len(frame)
+                if total >= limit:
+                    break
+            if not chunks:
+                return b""
+            joined = b"".join(reversed(chunks))
+            return joined[-limit:]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._frames.clear()
+            self._size = 0
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._size
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "frames": len(self._frames),
+                "bytes": self._size,
+                "seconds": round(self._size / WAKE_RING_BYTES_PER_S, 3),
+                "capacity_s": round(self._max_bytes / WAKE_RING_BYTES_PER_S, 3),
+            }
+
+
 class _EchoGuard:
     """Playback-reference-assisted acoustic echo gate & onset detector.
 
@@ -342,6 +418,7 @@ class _EchoGuard:
         self.echo_blocked = 0
         self.speech_accepted = 0
         self.preroll_flushes = 0
+        self.echo_cancelled_frames = 0
         self.last_res_est = 0.0
         self.last_r2 = 0.0
 
@@ -563,6 +640,84 @@ class _EchoGuard:
             self.echo_blocked += 1
             return False, False, res_est, r2_best
 
+    def cancel_echo(self, samples_16k: "np.ndarray", raw_pcm=None):
+        """Subtract the aligned playback echo from one normalised 16 kHz frame.
+
+        ``samples_16k`` is float32 in [-1, 1]; ``raw_pcm`` is the original
+        int16 frame returned untouched when no echo reference is active.
+        Returns int16 PCM suitable for the local wake detector and (in
+        ``wake_word`` mode) for Gemini Live. Uses the same playback-reference
+        ring and regularised multi-tap fit as ``evaluate()`` so FRIDAY's own
+        speaker output — including phrases containing "Friday" — does not mask
+        or self-trigger the wake word. Passes the raw frame through untouched
+        when no render reference is active or no echo is explained.
+        """
+        if np is None or self._ref_ring is None or samples_16k is None:
+            return raw_pcm
+        try:
+            if len(samples_16k) != CHUNK_SIZE:
+                return raw_pcm
+            if not self.has_active_reference():
+                return raw_pcm
+            with self._lock:
+                ref_copy = self._ref_ring.copy()
+            if float(np.sqrt(np.mean(ref_copy * ref_copy))) < 0.0025:
+                return raw_pcm
+            x = samples_16k.reshape(-1, 2).mean(axis=1).astype(np.float32)
+            x_ac = x - float(np.mean(x))
+            x_energy = float(np.dot(x_ac, x_ac))
+            if x_energy < 1e-8:
+                return raw_pcm
+
+            n_fft = self.REF_LEN_8K
+            r_fft = np.fft.rfft(ref_copy, n=n_fft)
+            x_fft = np.fft.rfft(x_ac[::-1], n=n_fft)
+            conv = np.fft.irfft(r_fft * x_fft, n=n_fft)
+            r2_csum = np.concatenate(([0.0], np.cumsum(ref_copy.astype(np.float64) ** 2)))
+            ends = np.arange(self.MIC_LEN_8K - 1, n_fft)
+            starts = ends - (self.MIC_LEN_8K - 1)
+            win_e = r2_csum[starts + self.MIC_LEN_8K] - r2_csum[starts]
+            min_win_e = max(self.MIC_LEN_8K * (0.002 ** 2), 0.008 * float(np.max(win_e)))
+            valid = win_e >= min_win_e
+            if not np.any(valid):
+                return raw_pcm
+            ncc = np.zeros_like(win_e)
+            ncc[valid] = np.clip(
+                np.abs(conv[ends[valid]]) / np.sqrt(win_e[valid] * x_energy), 0.0, 1.0
+            )
+            best_start = int(starts[int(np.argmax(ncc))])
+
+            cols_hf = []
+            for off in self._OFFS_HF:
+                s = best_start - off
+                if s >= 0 and s + self.MIC_LEN_8K <= n_fft:
+                    col = ref_copy[s:s + self.MIC_LEN_8K]
+                    if float(np.dot(col, col)) > 1e-8:
+                        cols_hf.append(col - float(np.mean(col)))
+            if not cols_hf:
+                return raw_pcm
+            ah = np.column_stack(cols_hf).astype(np.float64)
+            atah = ah.T @ ah
+            regh = 1e-5 * self.MIC_LEN_8K + 0.015 * float(np.trace(atah)) / len(cols_hf)
+            atah[np.diag_indices_from(atah)] += regh
+            wh = np.linalg.solve(atah, ah.T @ x_ac.astype(np.float64))
+            echo_h = ah @ wh
+            res_h = x_ac.astype(np.float64) - echo_h
+            xh_e = float(np.mean(x_ac.astype(np.float64) ** 2)) or 1e-12
+            r2_hf = max(0.0, 1.0 - float(np.mean(res_h ** 2)) / xh_e)
+            if r2_hf < 0.20:
+                return raw_pcm
+
+            # 0.92 gain avoids over-cancellation artifacts while removing the
+            # bulk of the direct + early-reflection speaker bleed.
+            echo_16 = np.repeat(echo_h.astype(np.float32), 2) * 0.92
+            cleaned = np.asarray(samples_16k, dtype=np.float32) - echo_16
+            with self._lock:
+                self.echo_cancelled_frames += 1
+            return np.clip(np.rint(cleaned * 32768.0), -32768, 32767).astype(np.int16)
+        except Exception:
+            return raw_pcm
+
     def stats(self) -> dict:
         with self._lock:
             return {
@@ -570,6 +725,7 @@ class _EchoGuard:
                 "echo_blocked": self.echo_blocked,
                 "speech_accepted": self.speech_accepted,
                 "preroll_flushes": self.preroll_flushes,
+                "echo_cancelled_frames": self.echo_cancelled_frames,
                 "noise_floor": round(self._noise_floor, 5),
                 "last_res_est": round(self.last_res_est, 5),
                 "last_r2": round(self.last_r2, 4),
@@ -1377,10 +1533,10 @@ TOOL_DECLARATIONS = [
                     "type": "STRING",
                     "description": (
                         "setup | test | list_clips | reset | start | stop | sleep | "
-                        "standby | set_idle_timeout | status | record | train | pause | "
-                        "resume | set_threshold | devices | diagnostics (default: "
-                        "status). Use 'setup' for any request to set up, create, record "
-                        "or train the wake word."
+                        "standby | set_idle_timeout | set_barge_in_mode | status | "
+                        "record | train | pause | resume | set_threshold | devices | "
+                        "diagnostics (default: status). Use 'setup' for any request to "
+                        "set up, create, record or train the wake word."
                     ),
                 },
                 "phrase":    {"type": "STRING", "description": "Custom wake phrase for setup/record (default: 'Hey Friday')"},
@@ -1393,6 +1549,10 @@ TOOL_DECLARATIONS = [
                 "cooldown":  {"type": "NUMBER", "description": "Post-trigger cooldown in seconds"},
                 "idle_timeout": {"type": "NUMBER", "description": (
                     "Seconds of inactivity before returning to standby (5-120, default 15)")},
+                "barge_in_mode": {"type": "STRING", "description": (
+                    "How to handle interruption while Friday speaks: wake_word "
+                    "(default, only 'Hey Friday' interrupts), open_mic (direct "
+                    "barge-in for headphone users), disabled (no interruption)")},
                 "device":    {"type": "INTEGER", "description": "Optional microphone device index"},
             },
             "required": []
@@ -1881,6 +2041,43 @@ for _decl in TOOL_DECLARATIONS:
                              "before executing this confirmed action.")}
 
 
+def _build_realtime_input_config(types):
+    """Conservative server-VAD config: low false-start sensitivity, 300 ms prefix.
+
+    ``START_OF_ACTIVITY_INTERRUPTS`` is kept intentionally so that once the
+    client-side wake gate releases the ring's post-wake audio, Gemini cancels
+    the old response turn and begins the new one. Ambient audio cannot reach
+    the server during playback because the client gates its mic frames closed.
+    Every SDK field is probed defensively for older ``google-genai`` builds.
+    """
+    if types is None:
+        return None
+    config_cls = getattr(types, "RealtimeInputConfig", None)
+    if config_cls is None:
+        return None
+    kwargs = {}
+    aad_cls = getattr(types, "AutomaticActivityDetection", None)
+    if aad_cls is not None:
+        aad = {}
+        start_cls = getattr(types, "StartSensitivity", None)
+        if start_cls is not None and hasattr(start_cls, "START_SENSITIVITY_LOW"):
+            aad["start_of_speech_sensitivity"] = start_cls.START_SENSITIVITY_LOW
+        aad["prefix_padding_ms"] = 300
+        try:
+            kwargs["automatic_activity_detection"] = aad_cls(**aad)
+        except TypeError:
+            pass
+    handling_cls = getattr(types, "ActivityHandling", None)
+    if handling_cls is not None and hasattr(handling_cls, "START_OF_ACTIVITY_INTERRUPTS"):
+        kwargs["activity_handling"] = handling_cls.START_OF_ACTIVITY_INTERRUPTS
+    if not kwargs:
+        return None
+    try:
+        return config_cls(**kwargs)
+    except TypeError:
+        return None
+
+
 class FridayLive:
 
     def __init__(self, ui: FridayUI, enable_bluetooth: bool = False):
@@ -1941,6 +2138,21 @@ class FridayLive:
         self._last_barge_flush_preroll = False
         self._last_barge_log_ts = 0.0
 
+        # Wake-word-gated barge-in state. Written by the wake callback thread
+        # and the PortAudio callback, read by the event loop; every mutable
+        # field is guarded by ``_barge_gate_lock`` (never nested with I/O).
+        self._barge_gate_lock = threading.Lock()
+        self._wake_ring = _WakeRingBuffer(WAKE_RING_SECONDS)
+        self._barge_in_mode = DEFAULT_BARGE_IN_MODE
+        self._wake_command_pending = False
+        self._post_tts_guard_until = 0.0
+        self._wake_interrupt_cooldown_until = 0.0
+        self._stale_playback_until = 0.0
+        self._local_wake_interrupted = False
+        self._wake_external_feed = False
+        self._wake_voice_identity = WAKE_VOICE_IDENTITY_DEFAULT
+        self._voice_matcher = None
+
         # Interruption lifecycle. Mutated only by the receive task: once the
         # provider reports `interrupted`, obsolete playback is invalidated and
         # audio of the cancelled turn is quarantined until its turn_complete.
@@ -1968,6 +2180,8 @@ class FridayLive:
                 on_state_change=self._on_wake_engine_state,
             )
             self._wake_idle_timeout_s = wake_module.get_idle_timeout()
+            self._barge_in_mode = wake_module.get_barge_in_mode()
+            self._arm_wake_external_feed()
         except Exception as exc:
             print(f"[WakeWord] Session hooks unavailable: {exc}")
         try:
@@ -1986,13 +2200,192 @@ class FridayLive:
             return None
 
     def _wake_engine_action(self, action: str) -> None:
-        engine = self._wake_engine or self._get_wake_engine()
+        # With a shared mic stream, the session gates which frames reach the
+        # detector instead of pausing the engine. Pausing here would silence
+        # wake-word barge-in during playback.
+        if action in ("pause", "resume") and getattr(self, "_wake_external_feed", False):
+            return
+        engine = getattr(self, "_wake_engine", None) or self._get_wake_engine()
         callback = getattr(engine, action, None)
         if callable(callback):
             try:
                 callback()
             except Exception as exc:
                 print(f"[WakeWord] {action} failed: {exc}")
+
+    def _arm_wake_external_feed(self) -> bool:
+        """Share FridayLive's single PortAudio input with the wake detector."""
+        try:
+            from actions import wake_word as wake_module
+            _, engine = wake_module._pick_engine()
+            enable = getattr(engine, "enable_external_feed", None)
+            if not callable(enable):
+                self._wake_external_feed = False
+                return False
+            wake_module.enable_external_feed(True)
+            enable(True)
+            self._wake_engine = engine
+            self._wake_external_feed = True
+            if wake_module._service is not engine:
+                svc_enable = getattr(wake_module._service, "enable_external_feed", None)
+                if callable(svc_enable):
+                    svc_enable(True)
+            return True
+        except Exception:
+            self._wake_external_feed = False
+            return False
+
+    def _set_wake_context(self, *, speaking: bool) -> None:
+        """Apply stricter wake confidence/cooldown while FRIDAY is playing."""
+        engine = getattr(self, "_wake_engine", None) or self._get_wake_engine()
+        setter = getattr(engine, "set_context", None)
+        if not callable(setter):
+            return
+        try:
+            setter(speaking=speaking)
+        except Exception as exc:
+            print(f"[WakeWord] set_context failed: {exc}")
+
+    def _wake_voice_allowed(self, samples_16k) -> bool:
+        """Optional primary-user voice gate for wake-word interrupts.
+
+        Fail-open when identity checking is disabled, no profiles are enrolled
+        or the embedder is unavailable; fail-closed (reject) only when enrolled
+        profiles exist and the speaker does not match.
+        """
+        if not self._wake_voice_identity or np is None:
+            return True
+        try:
+            if self._voice_matcher is None:
+                from vision.voice_identity import VoiceIdentityMatcher, VoiceProfileStore
+                store = VoiceProfileStore(BASE_DIR / DEFAULT_VOICE_PROFILES_PATH)
+                if not store.profiles:
+                    return True
+                self._voice_matcher = VoiceIdentityMatcher(store)
+            from actions.friday_wake import _embed
+            buf = getattr(self, "_voice_id_residual", None)
+            if buf is None or buf.size == 0:
+                buf = np.empty(0, dtype=np.int16)
+            combined = np.concatenate((buf, np.asarray(samples_16k, dtype=np.int16)))
+            usable = (len(combined) // 1280) * 1280
+            if usable == 0:
+                # A 64 ms PortAudio block is shorter than the 80 ms embedder
+                # frame: pad to avoid delaying identity checks by 3+ blocks.
+                sample = np.pad(combined, (0, 1280 - len(combined)))
+                self._voice_id_residual = np.empty(0, dtype=np.int16)
+                frames = [sample]
+            else:
+                self._voice_id_residual = combined[usable:].copy()
+                frames = list(combined[:usable].reshape(-1, 1280))
+            for frame in frames:
+                embedding = _embed(frame)
+                if embedding is None:
+                    return True
+                name, _score = self._voice_matcher.identify(embedding)
+                if name is None:
+                    return False
+            return True
+        except Exception:
+            return True
+
+    def _feed_wake_detector(self, samples_16k) -> bool:
+        """Feed one AEC-cleaned frame into the local wake-word detector."""
+        engine = getattr(self, "_wake_engine", None) or self._get_wake_engine()
+        feed = getattr(engine, "feed_external", None)
+        if not callable(feed):
+            return False
+        if not self._wake_voice_allowed(samples_16k):
+            return False
+        try:
+            feed(np.asarray(samples_16k, dtype=np.int16))
+            return True
+        except Exception as exc:
+            print(f"[WakeWord] feed_external failed: {exc}")
+            return False
+
+    def _wake_interrupt_eligible(self) -> bool:
+        """True when a wake detection should cancel playback and open the mic."""
+        now = time.monotonic()
+        with self._barge_gate_lock:
+            if now < self._wake_interrupt_cooldown_until:
+                return False
+            speaking = (self._is_speaking
+                        or self._current_phase() in (PHASE_SPEAKING, PHASE_WAKE_INTERRUPTING))
+            return speaking or now < self._post_tts_guard_until
+
+    def _stale_playback_active(self) -> bool:
+        """True while in-flight audio of a locally cancelled turn must be dropped."""
+        with self._barge_gate_lock:
+            return time.monotonic() < self._stale_playback_until
+
+    def _clear_stale_playback(self) -> None:
+        with self._barge_gate_lock:
+            self._stale_playback_until = 0.0
+
+    def _flush_playback_queue(self) -> int:
+        """Drain queued speaker PCM on the event loop (asyncio.Queue is not MT-safe)."""
+        queue = self.audio_in_queue
+        dropped = 0
+        if queue is None:
+            return 0
+        try:
+            while True:
+                queue.get_nowait()
+                dropped += 1
+        except (asyncio.QueueEmpty, Exception):
+            pass
+        return dropped
+
+    def _accept_local_interruption(self) -> None:
+        """Immediately invalidate local playback when the wake word fires.
+
+        Called from the wake callback thread: bumping ``_playback_epoch`` is
+        atomic and seen by ``_play_audio`` before its next 40 ms slice write,
+        while the ``asyncio.Queue`` drain is scheduled onto the event loop so
+        no cross-thread queue mutation can occur. Unlike the provider-driven
+        ``_accept_interruption``, this deliberately does NOT arm mic-intake
+        quarantine: the ring tail and the user's new command must flow to
+        Gemini without a gap.
+        """
+        now = time.monotonic()
+        with self._barge_gate_lock:
+            self._stale_playback_until = now + STALE_PLAYBACK_DROP_S
+            self._local_wake_interrupted = True
+            self._wake_command_pending = True
+            self._post_tts_guard_until = 0.0
+            self._intake_quarantined = False
+            self._interrupted_turn_pending = False
+        self._playback_epoch += 1
+        self._active_response_open = False
+        self._turn_already_completed = False
+        self._turn_complete = False
+        loop = self._loop
+        loop_running = getattr(loop, "is_running", None)
+        if callable(loop_running) and loop_running():
+            try:
+                loop.call_soon_threadsafe(self._flush_playback_queue)
+            except RuntimeError:
+                pass
+        else:
+            self._flush_playback_queue()
+
+    def _on_wake_interrupt(self) -> bool:
+        """Wake word during playback: stop Talking, cancel the turn, open mic."""
+        now = time.monotonic()
+        with self._barge_gate_lock:
+            if (now < self._wake_interrupt_cooldown_until
+                    or self.ui.muted or _wake_recording_active()):
+                return False
+            self._wake_interrupt_cooldown_until = now + WAKE_INTERRUPT_COOLDOWN_S
+        self._accept_local_interruption()
+        if self._wake_mode_active:
+            self._wake_up("wake-interrupt")
+        self.set_speaking(False)
+        self._set_phase(PHASE_WAKE_INTERRUPTING)
+        self._note_activity()
+        self.ui.write_log("SYS: Wake word — stopping playback, listening.")
+        print("[BargeIn] ⚡ Wake-word interrupt accepted — playback flushed")
+        return True
 
     def _note_activity(self) -> None:
         """Reset the auto-sleep countdown from any session activity signal."""
@@ -2051,8 +2444,14 @@ class FridayLive:
             self._last_activity_ts = time.monotonic()
         if not was_asleep:
             return False
+        if self._barge_in_mode == "wake_word" and self._wake_external_feed:
+            # Replay the ring's post-wake tail on the next open mic frame so a
+            # standby "Hey Friday, <command>" is just as zero-clip as a barge-in.
+            with self._barge_gate_lock:
+                self._wake_command_pending = True
         # Pausing (not stopping) keeps the local listener warm but prevents a
         # second "Hey Friday" or Friday's own TTS from re-triggering mid-talk.
+        # With a shared mic stream the router gates frames instead of pausing.
         self._wake_engine_action("pause")
         self._ui_leave_standby()
         self.ui.invoke()
@@ -2072,6 +2471,9 @@ class FridayLive:
             self._standby_pending = None
             self._last_activity_ts = time.monotonic()
         self._flush_mic_queue()
+        self._wake_ring.clear()
+        with self._barge_gate_lock:
+            self._wake_command_pending = False
         self._ui_enter_standby()
         self._wake_engine_action("resume")
         self.ui.write_log("SYS: Returning to standby — say 'Hey Friday' to wake me.")
@@ -2101,6 +2503,7 @@ class FridayLive:
                 self._standby_pending = None
                 self._last_activity_ts = time.monotonic()
         if active:
+            self._arm_wake_external_feed()
             if not was_active:
                 self.ui.write_log("SYS: Wake word active — standing by for 'Hey Friday'.")
             self._request_standby("wake-enabled")
@@ -2120,6 +2523,7 @@ class FridayLive:
             _name, engine = wake_module._pick_engine()
             if not getattr(engine, "available", False):
                 return
+            self._arm_wake_external_feed()
             with self._wake_lock:
                 self._wake_engine = engine
             result = engine.start()
@@ -2150,13 +2554,16 @@ class FridayLive:
             self._wake_up(f"manual:{source}")
 
     def _on_wake_detect(self):
-        """Local offline detection fired — unmute, invoke, open mic forwarding."""
+        """Local offline detection fired — interrupt playback or wake from standby."""
         try:
             if not self._ready or not self.session:
                 print("[WakeWord] ⚠️ Ignored — session not ready.")
                 return
             if not self._wake_mode_active:
                 return
+            if (self._barge_in_mode == "wake_word"
+                    and self._wake_interrupt_eligible()):
+                return self._on_wake_interrupt()
             # Un-mute on the GUI thread so the orb's muted colour follows.
             self.ui._dispatch(self.ui.state_machine.set_muted, False, "wake-word")
             self.ui.muted = False
@@ -2283,6 +2690,8 @@ class FridayLive:
             pass
         except Exception:
             pass
+        if hasattr(self, "_wake_ring"):
+            self._wake_ring.clear()
         if dropped:
             print(f"[FRIDAY] 🔇 Text-only mode: dropped {dropped} queued audio chunk(s)")
 
@@ -2330,9 +2739,31 @@ class FridayLive:
                     self._echo_ref = 0.0
                     self._speech_started_at = time.monotonic()
                 self._echo_guard.reset_turn_gates()
+                if self._barge_in_mode == "wake_word":
+                    # Close the server-side mic path while FRIDAY plays so
+                    # cached pre-playback room audio cannot trigger server VAD,
+                    # and tighten the local wake detector's confidence gate.
+                    try:
+                        self._flush_mic_queue()
+                    except Exception:
+                        pass
+                    self._safe_put_control("audio_stream_end")
+                    self._set_wake_context(speaking=True)
+                    with self._barge_gate_lock:
+                        self._post_tts_guard_until = 0.0
             self._set_phase(PHASE_SPEAKING)
         elif was:
             self._echo_guard.reset_turn_gates()
+            self._set_wake_context(speaking=False)
+            if self._barge_in_mode == "wake_word" and not getattr(
+                    self, "_local_wake_interrupted", False):
+                # Natural end of playback: hold the Live mic closed briefly so
+                # speaker tail / background chatter cannot open a stray turn,
+                # while the wake detector remains armed on AEC-cleaned audio.
+                with self._barge_gate_lock:
+                    self._post_tts_guard_until = time.monotonic() + POST_TTS_ECHO_GUARD_S
+            with self._barge_gate_lock:
+                self._local_wake_interrupted = False
             self.ui._dispatch(self.ui.bridge.setAmplitude, 0.0)
             # The idle window starts only once playback has drained, so the
             # user always gets the full timeout to reply to a finished answer.
@@ -2372,6 +2803,9 @@ class FridayLive:
             self.ui.set_state("THINKING")
         elif phase == PHASE_SPEAKING:
             self.ui.set_state("SPEAKING")
+        elif phase == PHASE_WAKE_INTERRUPTING:
+            if not self.ui.muted:
+                self.ui.set_state("WAKE_INTERRUPTING")
         elif phase == PHASE_LISTENING:
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
@@ -2505,6 +2939,9 @@ class FridayLive:
                 self._request_standby("voice:" + action)
             elif action in ("set_idle_timeout", "idle_timeout"):
                 self._wake_idle_timeout_s = wake_module.get_idle_timeout()
+                self._note_activity()
+            elif action in ("set_barge_in_mode", "barge_in_mode"):
+                self._barge_in_mode = wake_module.get_barge_in_mode()
                 self._note_activity()
             return result
 
@@ -2810,6 +3247,7 @@ class FridayLive:
             response_modalities=["AUDIO"],
             output_audio_transcription={},
             input_audio_transcription={},
+            realtime_input_config=_build_realtime_input_config(types),
             system_instruction="\n".join(parts),
             tools=[{"function_declarations": TOOL_DECLARATIONS}],
             # FRIDAY does not retain/bind server resumption handles to a
@@ -3079,11 +3517,23 @@ class FridayLive:
         while True:
             msg = await self.out_queue.get()
             async with self._send_lock:
+                if msg.get("control") == "audio_stream_end":
+                    # Flush server-side cached mic audio when the client closes
+                    # its mic during playback (automatic VAD mode only).
+                    await self.session.send_realtime_input(audio_stream_end=True)
+                    continue
                 await self.session.send_realtime_input(
                     audio=types.Blob(data=msg["data"], mime_type=msg["mime_type"])
                 )
 
     async def _listen_audio(self):
+        """One continuous mic capture stream → AEC → router → wake / Live API.
+
+        The stream is opened exactly once per session and is never closed or
+        reopened when switching between SPEAKING and LISTENING, avoiding
+        Windows WASAPI device contention and the ~200-400 ms PortAudio restart
+        that used to clip the first words of a wake-word command.
+        """
         print("[FRIDAY] 🎤 Mic started")
         loop = asyncio.get_running_loop()
 
@@ -3099,41 +3549,100 @@ class FridayLive:
             # the local detector keeps listening while the Gemini mic path is
             # completely closed (zero room chatter reaches the session).
             awake_for_mic = not self._wake_mode_active or self._awake
-            if (not self.ui.muted and not recording and awake_for_mic):
-                if not assistant_speaking:
-                    self._barge_preroll.clear()
-                    self._last_barge_flush_preroll = False
-                    if self._interrupted_render_tail and self._echo_guard.has_active_reference():
-                        samples = indata.astype(np.float32).reshape(-1) / 32768.0
-                        forward = self._echo_guard.evaluate(samples, tail_only=True)[0]
-                    else:
-                        forward = True
-                else:
-                    # Barge-in: while FRIDAY is speaking, only frames that
-                    # sound like user speech (and clearly exceed the playback
-                    # echo reference) reach the provider's server-side VAD.
-                    forward = self._barge_in_passes(indata)
-                    if forward and self._last_barge_flush_preroll:
-                        self._last_barge_flush_preroll = False
-                        for pr_data in list(self._barge_preroll):
-                            loop.call_soon_threadsafe(self._safe_put_mic, pr_data)
-                        self._barge_preroll.clear()
-                    elif not forward:
-                        # Two-frame confirmation can restore only its immediate
-                        # predecessor. Older rejects cannot belong to this onset.
-                        try:
-                            if indata is not None and getattr(indata, "size", 0) > 0:
-                                self._barge_preroll.append(indata.tobytes())
-                        except Exception:
-                            pass
-                if forward:
-                    data = indata.tobytes()
-                    loop.call_soon_threadsafe(self._safe_put_mic, data)
-            else:
+            now = time.monotonic()
+            with self._barge_gate_lock:
+                command_pending = self._wake_command_pending
+                tail_guard = now < self._post_tts_guard_until
+            mode = self._barge_in_mode
+            phase = self._current_phase()
+            privacy_blocked = self.ui.muted or recording
+
+            raw_pcm = indata.tobytes() if indata is not None else b""
+            clean_pcm = raw_pcm
+            clean_frame = indata
+            samples = None
+            if not privacy_blocked and np is not None and getattr(indata, "size", 0) > 0:
+                try:
+                    samples = indata.astype(np.float32).reshape(-1) / 32768.0
+                    cleaned = self._echo_guard.cancel_echo(samples, indata)
+                    if isinstance(cleaned, np.ndarray):
+                        clean_frame = cleaned
+                        clean_pcm = cleaned.astype(np.int16).tobytes()
+                except Exception:
+                    samples = None
+
+            if privacy_blocked:
+                with self._barge_gate_lock:
+                    self._wake_command_pending = False
+                    self._post_tts_guard_until = 0.0
                 self._barge_preroll.clear()
                 self._last_barge_flush_preroll = False
                 self._interrupted_render_tail = False
                 self._echo_guard.reset_reference()
+                self._wake_ring.clear()
+            else:
+                # Continuous ring: preserves the audio right after "Hey Friday"
+                # so the Live API sees an unbroken stream with no clipped words.
+                self._wake_ring.push(clean_pcm)
+                # Keep the local wake detector active whenever the Live mic is
+                # closed: idle/standby, AI playback, wake interrupt or the
+                # short post-TTS echo guard.
+                wake_listening = (
+                    (not awake_for_mic)
+                    or (mode == "wake_word"
+                        and (assistant_speaking or tail_guard
+                             or phase == PHASE_WAKE_INTERRUPTING))
+                )
+                if wake_listening and samples is not None:
+                    self._feed_wake_detector(clean_frame)
+
+                if mode == "wake_word":
+                    gate_open = awake_for_mic and not assistant_speaking and not tail_guard
+                elif mode == "open_mic":
+                    gate_open = awake_for_mic
+                else:
+                    gate_open = awake_for_mic and not assistant_speaking
+
+                if gate_open:
+                    if command_pending:
+                        with self._barge_gate_lock:
+                            self._wake_command_pending = False
+                        tail = self._wake_ring.tail(WAKE_TAIL_KEEP_S)
+                        if tail:
+                            # call_soon_threadsafe from this callback thread
+                            # preserves FIFO order with the current frame.
+                            loop.call_soon_threadsafe(self._safe_put_mic, tail)
+                        if self._current_phase() == PHASE_WAKE_INTERRUPTING:
+                            self._set_phase(PHASE_LISTENING)
+                    if mode == "open_mic" and assistant_speaking:
+                        # Legacy headphone mode: echo-gated direct barge-in.
+                        forward = self._barge_in_passes(indata)
+                        if forward and self._last_barge_flush_preroll:
+                            self._last_barge_flush_preroll = False
+                            for pr_data in list(self._barge_preroll):
+                                loop.call_soon_threadsafe(self._safe_put_mic, pr_data)
+                            self._barge_preroll.clear()
+                        elif not forward:
+                            try:
+                                if indata is not None and getattr(indata, "size", 0) > 0:
+                                    self._barge_preroll.append(indata.tobytes())
+                            except Exception:
+                                pass
+                    elif (mode == "open_mic" and not assistant_speaking
+                          and self._interrupted_render_tail
+                          and self._echo_guard.has_active_reference()):
+                        samples_in = indata.astype(np.float32).reshape(-1) / 32768.0
+                        forward = self._echo_guard.evaluate(samples_in, tail_only=True)[0]
+                    else:
+                        forward = True
+                    if forward:
+                        loop.call_soon_threadsafe(self._safe_put_mic,
+                                                  clean_pcm if mode == "wake_word" else raw_pcm)
+                else:
+                    self._barge_preroll.clear()
+                    self._last_barge_flush_preroll = False
+                    if assistant_speaking or tail_guard or mode == "disabled":
+                        self._interrupted_render_tail = False
 
             # Voice reactivity: feed live mic energy to the Siri orb so the
             # ribbons respond to the user's voice in real time. Kept cheap and
@@ -3141,7 +3650,7 @@ class FridayLive:
             # cross-thread dispatcher is never flooded. While dormant the orb
             # always gets 0.0, so background noise cannot animate the dock.
             try:
-                if (np is not None and not assistant_speaking
+                if (np is not None and not assistant_speaking and not tail_guard
                         and not self.ui.muted and not recording):
                     rms = float(np.sqrt(np.mean(
                         np.square(indata.astype(np.float32))))) / 32768.0
@@ -3153,7 +3662,6 @@ class FridayLive:
                     amp = 0.0
             except Exception:
                 amp = 0.0
-            now = time.monotonic()
             if not assistant_speaking and now - self._last_mic_amp_ts > 0.03:
                 self._last_mic_amp_ts = now
                 self.ui._dispatch(self.ui.bridge.setAmplitude, amp)
@@ -3184,10 +3692,24 @@ class FridayLive:
             self._barge_preroll.clear()
             self._last_barge_flush_preroll = False
             self._echo_guard.reset_turn_gates()
+            self._wake_ring.clear()
 
     def _safe_put_mic(self, data):
+        queue = self.out_queue
+        if queue is None or not data:
+            return
         try:
-            self.out_queue.put_nowait({"data": data, "mime_type": "audio/pcm"})
+            queue.put_nowait({"data": data, "mime_type": "audio/pcm"})
+        except asyncio.QueueFull:
+            pass
+
+    def _safe_put_control(self, kind: str):
+        """Queue a Live API control message in order with mic PCM frames."""
+        queue = self.out_queue
+        if queue is None:
+            return
+        try:
+            queue.put_nowait({"control": kind})
         except asyncio.QueueFull:
             pass
 
@@ -3196,6 +3718,12 @@ class FridayLive:
         stats = self._echo_guard.stats()
         stats["playback_epoch"] = self._playback_epoch
         stats["intake_quarantined"] = self._intake_quarantined
+        stats["mode"] = self._barge_in_mode
+        stats["wake_external_feed"] = self._wake_external_feed
+        stats["ring"] = self._wake_ring.stats()
+        with self._barge_gate_lock:
+            stats["wake_command_pending"] = self._wake_command_pending
+            stats["post_tts_guard"] = time.monotonic() < self._post_tts_guard_until
         return stats
 
     def _barge_in_passes(self, indata) -> bool:
@@ -3290,6 +3818,9 @@ class FridayLive:
         self._playback_epoch += 1
         self._active_response_open = False
         self._turn_already_completed = False
+        self._clear_stale_playback()
+        with self._barge_gate_lock:
+            self._local_wake_interrupted = False
         if quarantine:
             self._intake_quarantined = True
             self._interrupted_turn_pending = True
@@ -3402,11 +3933,20 @@ class FridayLive:
                             self._turn_already_completed
                             and not self._active_response_open
                         )
-                        self._accept_interruption(quarantine=not idle_after_turn)
+                        # A locally accepted wake-word interrupt already flushed
+                        # playback and opened the mic for the new command; the
+                        # provider's `interrupted` must not quarantine that audio.
+                        with self._barge_gate_lock:
+                            local_wake = self._local_wake_interrupted
+                            self._local_wake_interrupted = False
+                        self._accept_interruption(
+                            quarantine=not (idle_after_turn or local_wake)
+                        )
 
                     if (response.data
                             and not getattr(self.ui, "silent_mode", False)
-                            and not self._is_intake_quarantined()):
+                            and not self._is_intake_quarantined()
+                            and not self._stale_playback_active()):
                         self._turn_complete = False
                         self._turn_already_completed = False
                         self._active_response_open = True
@@ -3421,7 +3961,8 @@ class FridayLive:
                             # flag for the cancelled turn (that would close
                             # the mic gate the interruption just reopened).
                             if (not getattr(self.ui, "silent_mode", False)
-                                    and not self._is_intake_quarantined()):
+                                    and not self._is_intake_quarantined()
+                                    and not self._stale_playback_active()):
                                 self._turn_complete = False
                                 self._turn_already_completed = False
                                 self._active_response_open = True
@@ -3442,6 +3983,7 @@ class FridayLive:
                             self._note_activity()
                             self._active_response_open = False
                             self._turn_already_completed = True
+                            self._clear_stale_playback()
                             if self._interrupted_turn_pending:
                                 # This completes the *cancelled* turn: the
                                 # playback release flag belongs to the real
@@ -3851,6 +4393,19 @@ class FridayLive:
                     self._echo_guard.reset_session()
                     self._barge_preroll.clear()
                     self._last_barge_flush_preroll = False
+                    ring = getattr(self, "_wake_ring", None)
+                    if ring is not None:
+                        ring.clear()
+                    self._barge_in_mode = getattr(
+                        self, "_barge_in_mode", DEFAULT_BARGE_IN_MODE)
+                    gate_lock = getattr(self, "_barge_gate_lock", None)
+                    if gate_lock is not None:
+                        with gate_lock:
+                            self._wake_command_pending = False
+                            self._post_tts_guard_until = 0.0
+                            self._stale_playback_until = 0.0
+                            self._local_wake_interrupted = False
+                    self._set_wake_context(speaking=False)
                     self._turn_complete   = False
                     with self._barge_lock:
                         self._echo_ref = 0.0
@@ -3959,6 +4514,15 @@ class FridayLive:
                 # quarantine, no pending interrupted-turn bookkeeping.
                 self._intake_quarantined = False
                 self._interrupted_turn_pending = False
+                ring = getattr(self, "_wake_ring", None)
+                if ring is not None:
+                    ring.clear()
+                gate_lock = getattr(self, "_barge_gate_lock", None)
+                if gate_lock is not None:
+                    with gate_lock:
+                        self._wake_command_pending = False
+                        self._stale_playback_until = 0.0
+                        self._local_wake_interrupted = False
 
                 if client is not None and key_manager is not None:
                     await key_manager.close_async_client(client)
