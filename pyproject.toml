@@ -10,8 +10,7 @@ readme = "readme.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [
-    { name = "Musayev Doniyor (Kaizo)", email = "doniyormusayev2009@gmail.com" },
-    { name = "Otabek Abduvaliyev", email = "otabek@example.com" }
+    { name = "Mayank Kashyap", email = "kashyapmayank446@gmail.com" }
 ]
 keywords = ["ai", "assistant", "gemini", "voice", "desktop-automation", "multimodal"]
 classifiers = [
