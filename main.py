@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import threading
 import json
 import sys
@@ -2145,6 +2146,9 @@ class FridayLive:
         self._wake_ring = _WakeRingBuffer(WAKE_RING_SECONDS)
         self._barge_in_mode = DEFAULT_BARGE_IN_MODE
         self._wake_command_pending = False
+        self._wake_turn_gated = False
+        self._wake_gate_reason = ""
+        self._unexpected_interruptions = 0
         self._post_tts_guard_until = 0.0
         self._wake_interrupt_cooldown_until = 0.0
         self._stale_playback_until = 0.0
@@ -2304,14 +2308,110 @@ class FridayLive:
             return False
 
     def _wake_interrupt_eligible(self) -> bool:
-        """True when a wake detection should cancel playback and open the mic."""
+        """True when a wake detection should cancel the turn and open the mic.
+
+        Covers playback, tool execution / thinking, pending post-tool model
+        generation and the short post-TTS echo guard.
+        """
         now = time.monotonic()
         with self._barge_gate_lock:
             if now < self._wake_interrupt_cooldown_until:
                 return False
-            speaking = (self._is_speaking
-                        or self._current_phase() in (PHASE_SPEAKING, PHASE_WAKE_INTERRUPTING))
-            return speaking or now < self._post_tts_guard_until
+            active = (self._is_speaking
+                      or self._wake_turn_gated
+                      or self._current_phase() in (
+                          PHASE_SPEAKING, PHASE_THINKING, PHASE_WAKE_INTERRUPTING))
+            return active or now < self._post_tts_guard_until
+
+    def _wake_gate_closed(self, now: float | None = None) -> bool:
+        """True when wake_word mode must feed ONLY the local wake detector."""
+        if self._barge_in_mode != "wake_word":
+            return False
+        t = time.monotonic() if now is None else now
+        with self._barge_gate_lock:
+            if self._wake_turn_gated or t < self._post_tts_guard_until:
+                return True
+        if self._is_speaking:
+            return True
+        # PHASE_WAKE_INTERRUPTING is not a hold: the ring tail and the user's
+        # same-breath command must flow to Live with zero clipped syllables.
+        return self._current_phase() in (PHASE_SPEAKING, PHASE_THINKING)
+
+    def _arm_wake_turn_gate(self, reason: str = "") -> None:
+        """Close the Live mic gate for a response/tool turn (event-loop thread).
+
+        Flushes any queued mic PCM so ambient room noise or newly started
+        external audio (YouTube/browser) cannot collide with Gemini's response
+        generation, and sends ``audio_stream_end`` to flush server-side VAD
+        history. The local wake detector stays armed on AEC-cleaned frames.
+        """
+        if getattr(self, "_barge_in_mode", DEFAULT_BARGE_IN_MODE) != "wake_word":
+            return
+        gate_lock = getattr(self, "_barge_gate_lock", None)
+        with gate_lock if gate_lock is not None else nullcontext():
+            was_gated = getattr(self, "_wake_turn_gated", False)
+            self._wake_turn_gated = True
+            self._wake_gate_reason = reason
+        dropped = 0
+        try:
+            dropped = self._flush_mic_queue()
+        except Exception:
+            pass
+        if not was_gated or dropped:
+            self._safe_put_control("audio_stream_end")
+
+    def _disarm_wake_turn_gate(self) -> None:
+        """Allow the mic gate to reopen once the active response turn is done."""
+        gate_lock = getattr(self, "_barge_gate_lock", None)
+        with gate_lock if gate_lock is not None else nullcontext():
+            if not hasattr(self, "_wake_turn_gated"):
+                return
+            self._wake_turn_gated = False
+            self._wake_gate_reason = ""
+
+    def _unexpected_server_interruption(self) -> None:
+        """Ignore an unprompted provider `interrupted` in wake_word mode.
+
+        Strict client-side gating means the server should never hear a barge-in
+        unless ``_accept_local_interruption`` armed one. Stray events caused by
+        external speaker audio (e.g. YouTube) must not flush playback or reset
+        turn state; instead re-assert the wake-only mic gate.
+        """
+        self._unexpected_interruptions += 1
+        self._arm_wake_turn_gate("unexpected-server-interrupted")
+        self.ui.write_log("SYS: Ignored stray server interruption (wake-word mode).")
+        print(
+            "[BargeIn] ⛔ Ignored unexpected server interruption — "
+            "no local wake trigger; mic gate held closed"
+        )
+
+    async def _send_tool_response_clean(self, session, fn_responses, *, generation=None):
+        """Flush stale mic PCM under ``_send_lock``, then submit tool results.
+
+        Serialising with ``_send_realtime`` guarantees no in-flight mic frame
+        can slip through after the drain and before the tool response.
+        """
+        send_lock = getattr(self, "_send_lock", None)
+        lock_ctx = (send_lock if send_lock is not None
+                    and hasattr(send_lock, "__aenter__") else nullcontext())
+        async with lock_ctx:
+            if (generation is not None
+                    and getattr(self, "_session_generation", None) != generation):
+                return
+            if (getattr(self, "_barge_in_mode", DEFAULT_BARGE_IN_MODE) == "wake_word"
+                    and hasattr(self, "_barge_gate_lock")):
+                with self._barge_gate_lock:
+                    self._wake_turn_gated = True
+                    self._wake_gate_reason = "tool-response"
+                    try:
+                        dropped = self._flush_mic_queue()
+                    except Exception:
+                        dropped = 0
+                    if dropped:
+                        self._safe_put_control("audio_stream_end")
+            # Keep the direct call in this frame so the tool-dispatch audit
+            # contract can see it here.
+            await session.send_tool_response(function_responses=fn_responses)
 
     def _stale_playback_active(self) -> bool:
         """True while in-flight audio of a locally cancelled turn must be dropped."""
@@ -2352,6 +2452,8 @@ class FridayLive:
             self._stale_playback_until = now + STALE_PLAYBACK_DROP_S
             self._local_wake_interrupted = True
             self._wake_command_pending = True
+            self._wake_turn_gated = False
+            self._wake_gate_reason = ""
             self._post_tts_guard_until = 0.0
             self._intake_quarantined = False
             self._interrupted_turn_pending = False
@@ -2370,7 +2472,7 @@ class FridayLive:
             self._flush_playback_queue()
 
     def _on_wake_interrupt(self) -> bool:
-        """Wake word during playback: stop Talking, cancel the turn, open mic."""
+        """Wake word during playback/tool/pending generation: cancel and listen."""
         now = time.monotonic()
         with self._barge_gate_lock:
             if (now < self._wake_interrupt_cooldown_until
@@ -2424,16 +2526,19 @@ class FridayLive:
     def _ui_leave_standby(self) -> None:
         self.ui.set_standby(False)
 
-    def _flush_mic_queue(self) -> None:
-        """Drop mic PCM captured just before standby so nothing leaks to Live."""
+    def _flush_mic_queue(self) -> int:
+        """Drop queued mic PCM/control messages (event-loop thread only)."""
         queue = self.out_queue
+        dropped = 0
         if queue is None:
-            return
+            return 0
         try:
             while True:
                 queue.get_nowait()
+                dropped += 1
         except Exception:
             pass
+        return dropped
 
     def _wake_up(self, reason: str = "manual") -> bool:
         """Standby → active: open the mic path and gate local re-triggers."""
@@ -2743,11 +2848,7 @@ class FridayLive:
                     # Close the server-side mic path while FRIDAY plays so
                     # cached pre-playback room audio cannot trigger server VAD,
                     # and tighten the local wake detector's confidence gate.
-                    try:
-                        self._flush_mic_queue()
-                    except Exception:
-                        pass
-                    self._safe_put_control("audio_stream_end")
+                    self._arm_wake_turn_gate("speaking")
                     self._set_wake_context(speaking=True)
                     with self._barge_gate_lock:
                         self._post_tts_guard_until = 0.0
@@ -2755,6 +2856,7 @@ class FridayLive:
         elif was:
             self._echo_guard.reset_turn_gates()
             self._set_wake_context(speaking=False)
+            self._disarm_wake_turn_gate()
             if self._barge_in_mode == "wake_word" and not getattr(
                     self, "_local_wake_interrupted", False):
                 # Natural end of playback: hold the Live mic closed briefly so
@@ -3553,8 +3655,13 @@ class FridayLive:
             with self._barge_gate_lock:
                 command_pending = self._wake_command_pending
                 tail_guard = now < self._post_tts_guard_until
+                turn_gated = self._wake_turn_gated
             mode = self._barge_in_mode
             phase = self._current_phase()
+            # PHASE_WAKE_INTERRUPTING is intentionally NOT a hold: the ring
+            # tail and following command must flow to Live immediately.
+            wake_hold = (turn_gated or assistant_speaking or tail_guard
+                         or phase == PHASE_THINKING)
             privacy_blocked = self.ui.muted or recording
 
             raw_pcm = indata.tobytes() if indata is not None else b""
@@ -3585,19 +3692,17 @@ class FridayLive:
                 # so the Live API sees an unbroken stream with no clipped words.
                 self._wake_ring.push(clean_pcm)
                 # Keep the local wake detector active whenever the Live mic is
-                # closed: idle/standby, AI playback, wake interrupt or the
-                # short post-TTS echo guard.
+                # closed: idle/standby, THINKING/tool execution, pending model
+                # response, AI playback, wake interrupt and the post-TTS guard.
                 wake_listening = (
                     (not awake_for_mic)
-                    or (mode == "wake_word"
-                        and (assistant_speaking or tail_guard
-                             or phase == PHASE_WAKE_INTERRUPTING))
+                    or (mode == "wake_word" and wake_hold)
                 )
                 if wake_listening and samples is not None:
                     self._feed_wake_detector(clean_frame)
 
                 if mode == "wake_word":
-                    gate_open = awake_for_mic and not assistant_speaking and not tail_guard
+                    gate_open = awake_for_mic and not wake_hold
                 elif mode == "open_mic":
                     gate_open = awake_for_mic
                 else:
@@ -3641,7 +3746,7 @@ class FridayLive:
                 else:
                     self._barge_preroll.clear()
                     self._last_barge_flush_preroll = False
-                    if assistant_speaking or tail_guard or mode == "disabled":
+                    if wake_hold or mode == "disabled":
                         self._interrupted_render_tail = False
 
             # Voice reactivity: feed live mic energy to the Siri orb so the
@@ -3650,7 +3755,7 @@ class FridayLive:
             # cross-thread dispatcher is never flooded. While dormant the orb
             # always gets 0.0, so background noise cannot animate the dock.
             try:
-                if (np is not None and not assistant_speaking and not tail_guard
+                if (np is not None and not wake_hold
                         and not self.ui.muted and not recording):
                     rms = float(np.sqrt(np.mean(
                         np.square(indata.astype(np.float32))))) / 32768.0
@@ -3723,7 +3828,10 @@ class FridayLive:
         stats["ring"] = self._wake_ring.stats()
         with self._barge_gate_lock:
             stats["wake_command_pending"] = self._wake_command_pending
+            stats["wake_turn_gated"] = self._wake_turn_gated
+            stats["wake_gate_reason"] = self._wake_gate_reason
             stats["post_tts_guard"] = time.monotonic() < self._post_tts_guard_until
+        stats["unexpected_interruptions"] = self._unexpected_interruptions
         return stats
 
     def _barge_in_passes(self, indata) -> bool:
@@ -3800,7 +3908,8 @@ class FridayLive:
             return False
         return True
 
-    def _accept_interruption(self, *, quarantine: bool = True) -> None:
+    def _accept_interruption(self, *, quarantine: bool = True,
+                             origin: str = "provider") -> None:
         """Invalidate everything that belongs to an interrupted response.
 
         The single local interruption lifecycle: called from the receive task
@@ -3844,8 +3953,12 @@ class FridayLive:
             self.set_speaking(False)
         except Exception:
             pass
-        print(f"[FRIDAY] ⏹ Interruption accepted — "
-              f"dropped {dropped} queued audio chunk(s)")
+        if origin == "wake":
+            print(f"[BargeIn] ⚡ Wake-initiated interruption accepted — "
+                  f"dropped {dropped} queued audio chunk(s)")
+        else:
+            print(f"[FRIDAY] ⏹ Interruption accepted — "
+                  f"dropped {dropped} queued audio chunk(s)")
 
     def _cancel_background_tool_calls(self, ids) -> None:
         """Honour a provider ``tool_call_cancellation`` (interruption discard).
@@ -3939,9 +4052,16 @@ class FridayLive:
                         with self._barge_gate_lock:
                             local_wake = self._local_wake_interrupted
                             self._local_wake_interrupted = False
-                        self._accept_interruption(
-                            quarantine=not (idle_after_turn or local_wake)
-                        )
+                        if self._barge_in_mode == "wake_word" and not local_wake:
+                            # No local "Hey Friday" fired: this came from stray
+                            # ambient or external speaker audio reaching server
+                            # VAD. Ignore it instead of flushing playback.
+                            self._unexpected_server_interruption()
+                        else:
+                            self._accept_interruption(
+                                quarantine=not (idle_after_turn or local_wake),
+                                origin="wake" if local_wake else "provider",
+                            )
 
                     if (response.data
                             and not getattr(self.ui, "silent_mode", False)
@@ -3984,6 +4104,17 @@ class FridayLive:
                             self._active_response_open = False
                             self._turn_already_completed = True
                             self._clear_stale_playback()
+                            if self._barge_in_mode == "wake_word":
+                                if not self._is_speaking:
+                                    # Response generation is done and no
+                                    # playback is draining: keep a short echo
+                                    # guard, then reopen the mic for follow-up.
+                                    self._disarm_wake_turn_gate()
+                                    with self._barge_gate_lock:
+                                        self._post_tts_guard_until = (
+                                            time.monotonic() + POST_TTS_ECHO_GUARD_S)
+                                # If playback is still draining, set_speaking(False)
+                                # will disarm the gate when audio completes.
                             if self._interrupted_turn_pending:
                                 # This completes the *cancelled* turn: the
                                 # playback release flag belongs to the real
@@ -4027,6 +4158,11 @@ class FridayLive:
 
                     if response.tool_call:
                         self._note_activity()
+                        # Close the Live mic gate for the whole tool execution
+                        # window (e.g. youtube_video taking ~10 s): only the
+                        # local wake detector listens, so external app audio or
+                        # room chatter cannot produce phantom interruptions.
+                        self._arm_wake_turn_gate("tool-call")
                         # Live can emit a tool call before turn_complete. Arm an
                         # exact spoken affirmation before dispatch, not afterward.
                         if not input_approval_handled and self._is_explicit_approval(" ".join(in_buf)):
@@ -4054,8 +4190,8 @@ class FridayLive:
                             else:
                                 fn_responses.append(await self._execute_tool(fc))
                         if fn_responses:
-                            await self.session.send_tool_response(
-                                function_responses=fn_responses
+                            await self._send_tool_response_clean(
+                                self.session, fn_responses
                             )
                         for fc in background:
                             task = asyncio.create_task(
@@ -4151,10 +4287,27 @@ class FridayLive:
                     or not self._ready):
                 print(f"[FRIDAY] ⏭ {fc.name} finished after its session closed")
                 return
+            if (self.session is not session or self._session_generation != generation
+                    or not self._ready):
+                return
+            # Flush stale mic PCM under ``_send_lock`` immediately before
+            # submitting the tool result, so ambient noise or newly started
+            # external audio cannot collide with Gemini's reply generation.
             async with send_lock:
                 if (self.session is not session or self._session_generation != generation
                         or not self._ready):
                     return
+                if (getattr(self, "_barge_in_mode", DEFAULT_BARGE_IN_MODE) == "wake_word"
+                        and hasattr(self, "_barge_gate_lock")):
+                    with self._barge_gate_lock:
+                        self._wake_turn_gated = True
+                        self._wake_gate_reason = "tool-response"
+                    try:
+                        dropped = self._flush_mic_queue()
+                    except Exception:
+                        dropped = 0
+                    if dropped:
+                        self._safe_put_control("audio_stream_end")
                 await session.send_tool_response(function_responses=[fr])
         except asyncio.CancelledError:
             raise
@@ -4402,9 +4555,12 @@ class FridayLive:
                     if gate_lock is not None:
                         with gate_lock:
                             self._wake_command_pending = False
+                            self._wake_turn_gated = False
+                            self._wake_gate_reason = ""
                             self._post_tts_guard_until = 0.0
                             self._stale_playback_until = 0.0
                             self._local_wake_interrupted = False
+                            self._unexpected_interruptions = 0
                     self._set_wake_context(speaking=False)
                     self._turn_complete   = False
                     with self._barge_lock:
@@ -4521,6 +4677,8 @@ class FridayLive:
                 if gate_lock is not None:
                     with gate_lock:
                         self._wake_command_pending = False
+                        self._wake_turn_gated = False
+                        self._wake_gate_reason = ""
                         self._stale_playback_until = 0.0
                         self._local_wake_interrupted = False
 

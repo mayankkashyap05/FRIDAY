@@ -554,3 +554,311 @@ def test_ui_state_and_controller_map_wake_interrupting_to_listening():
     assert UiState.coerce("WAKE_INTERRUPTING") is UiState.WAKE_INTERRUPTING
     controller_src = Path(__file__).resolve().parent.parent / "ui" / "bridge" / "controller.py"
     assert "'WAKE_INTERRUPTING': 'listening'" in controller_src.read_text(encoding="utf-8")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Live-test gap: THINKING / tool / post-tool-turn wake-only gating
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _ns(**kwargs):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kwargs)
+
+
+def _content(*, interrupted=None, complete=False, out_text=None, in_text=None):
+    return _ns(
+        turn_complete=complete,
+        interrupted=interrupted,
+        output_transcription=_ns(text=out_text) if out_text else None,
+        input_transcription=_ns(text=in_text) if in_text else None,
+    )
+
+
+def _msg(*, data=None, sc=None, tool_call=None, cancel=None):
+    return _ns(data=data, server_content=sc, tool_call=tool_call,
+               tool_call_cancellation=cancel)
+
+
+class _ReceiveSession:
+    """Synthetic Live session that records the mic queue at tool submission."""
+
+    def __init__(self, messages, on_tool_response=None):
+        self.messages = list(messages)
+        self.on_tool_response = on_tool_response
+        self.tool_responses = []
+
+    async def receive(self):
+        for message in self.messages:
+            yield message
+        raise asyncio.CancelledError()
+
+    async def send_tool_response(self, *, function_responses):
+        if self.on_tool_response is not None:
+            self.on_tool_response()
+        self.tool_responses.append(function_responses)
+
+
+async def _run_receive(live, messages, *, on_tool_response=None):
+    live.session = _ReceiveSession(messages, on_tool_response)
+    live._send_lock = asyncio.Lock()
+    live._ready = True
+    if getattr(live, "audio_in_queue", None) is None:
+        live.audio_in_queue = asyncio.Queue()
+    with pytest.raises(asyncio.CancelledError):
+        await live._receive_audio()
+
+
+def test_playback_wake_sensitivity_preserved_at_live_validated_threshold():
+    """Live 0.46 / 0.59 genuine barge-ins must not be filtered by a raised delta."""
+    from config.audio import WAKE_INTERRUPT_THRESHOLD_DELTA
+    assert WAKE_INTERRUPT_THRESHOLD_DELTA == 0.0
+    assert ww.WAKE_INTERRUPT_THRESHOLD_DELTA == 0.0
+
+
+def test_thinking_and_tool_execution_gate_mic_but_keep_local_wake_detector_alive(monkeypatch):
+    """Loud ambient / YouTube-like audio during THINKING and tools sends zero PCM."""
+    async def scenario():
+        live = _live()
+        engine = ExternalWakeEngine()
+        task, stream, opened = await _mic_stream(monkeypatch, live, engine)
+        live.audio_in_queue = asyncio.Queue()
+        live.audio_in_queue.put_nowait(b"pending-reply")
+        live._set_phase(main.PHASE_THINKING)
+        live._arm_wake_turn_gate("tool-call")
+        await _drain()
+        assert live._wake_turn_gated is True
+        assert live._wake_gate_reason == "tool-call"
+        assert "audio_stream_end" in _control_messages(live)
+        assert _audio_messages(live) == []
+        epoch = live._playback_epoch
+
+        # Ambient speech and loud non-TTS YouTube/laptop speaker audio over ~10 s
+        # of tool execution: no echo reference exists (external app playback).
+        for seed, rms in ((1, 0.06), (2, 0.22), (3, 0.30), (4, 0.18), (5, 0.25)):
+            stream.callback(_frame(rms, seed=seed), main.CHUNK_SIZE, None, None)
+            await _drain()
+            assert _audio_messages(live) == [], "ambient audio leaked to Gemini Live"
+            assert live._playback_epoch == epoch
+            assert live._current_phase() == main.PHASE_THINKING
+            assert live.audio_in_queue.qsize() == 1, "playback queue was flushed by noise"
+
+        assert len(opened) == 1, "mic stream reopened during tool execution"
+        assert len(engine.fed_frames) == 5, "local wake detector was not fed during THINKING"
+        assert live._wake_interrupt_eligible() is True, "wake interrupt was disabled mid-tool"
+        assert live._wake_gate_closed() is True
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_tool_response_submission_flushes_mic_queue_before_gemini_reply(monkeypatch, capsys):
+    """Queued mic PCM is dropped right before tool results reach Gemini."""
+    async def scenario():
+        live = _live()
+        engine = ExternalWakeEngine()
+        task, stream, _ = await _mic_stream(monkeypatch, live, engine)
+        engine.feed_external = lambda block: None  # deterministic: no wake firing
+        live._arm_wake_turn_gate("tool-call")
+        while live.out_queue.qsize():
+            live.out_queue.get_nowait()
+
+        # Ambient noise queued between the tool call and tool-response submission.
+        for i in range(4):
+            live.out_queue.put_nowait({"data": _frame(0.25, seed=40 + i).tobytes()})
+        assert len(_audio_messages(live)) == 4
+
+        queue_sizes = []
+
+        def on_submit():
+            queue_sizes.append(len(_audio_messages(live)))
+
+        async def fake_execute(fc):
+            return _ns(id=fc.id, name=fc.name, response={"result": "ok"})
+        live._execute_tool = fake_execute
+        call = _ns(id="call-1", name="youtube_video", args={"query": "lofi"})
+        await _run_receive(
+            live,
+            [_msg(tool_call=_ns(function_calls=[call]))],
+            on_tool_response=on_submit,
+        )
+        assert queue_sizes == [0], "stale mic PCM was still queued at submission"
+        assert live._wake_turn_gated is True
+        assert live._wake_gate_reason == "tool-response"
+        assert _audio_messages(live) == []
+        assert "audio_stream_end" in _control_messages(live)
+        assert live._unexpected_interruptions == 0
+
+        # External YouTube audio arriving while Gemini composes the post-tool
+        # reply must not reach the server or flush playback.
+        live.audio_in_queue.put_nowait(b"post-tool-reply")
+        for i in range(3):
+            stream.callback(_frame(0.28, seed=60 + i), main.CHUNK_SIZE, None, None)
+            await _drain()
+            assert _audio_messages(live) == []
+        assert live.audio_in_queue.qsize() == 1
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert "Interruption accepted" not in capsys.readouterr().out
+
+
+def test_unexpected_server_interruption_is_ignored_and_logged_separately(capsys):
+    """Phantom provider `interrupted` without local wake must not reset playback."""
+    async def scenario():
+        live = _live()
+        live.out_queue = asyncio.Queue()
+        live.audio_in_queue = asyncio.Queue()
+        for i in range(3):
+            live.audio_in_queue.put_nowait(f"chunk-{i}".encode())
+        live.set_speaking(True)
+        epoch = live._playback_epoch
+        live._arm_wake_turn_gate("tool-response")
+        while live.out_queue.qsize():
+            live.out_queue.get_nowait()
+        capsys.readouterr()
+
+        await _run_receive(live, [_msg(sc=_content(interrupted=True))])
+        assert live._playback_epoch == epoch, "playback epoch bumped without wake"
+        assert live.audio_in_queue.qsize() == 3, "playback queue flushed without wake"
+        assert live._is_speaking is True
+        assert live._wake_turn_gated is True
+        assert live._wake_gate_reason == "unexpected-server-interrupted"
+        assert live._unexpected_interruptions == 1
+
+    asyncio.run(scenario())
+    out = capsys.readouterr().out
+    assert "[BargeIn] ⛔ Ignored unexpected server interruption" in out
+    assert "[FRIDAY] ⏹ Interruption accepted" not in out
+    assert "[BargeIn] ⚡ Wake-initiated interruption accepted" not in out
+
+
+def test_wake_initiated_server_interruption_is_logged_as_wake_origin(capsys):
+    """Local wake + provider `interrupted` logs wake origin, not a phantom reset."""
+    async def scenario():
+        live = _live()
+        live.out_queue = asyncio.Queue()
+        live.audio_in_queue = asyncio.Queue()
+        live.set_speaking(True)
+        live._arm_wake_turn_gate("speaking")
+        live._accept_local_interruption()
+        capsys.readouterr()
+
+        await _run_receive(live, [_msg(sc=_content(interrupted=True))])
+        assert live._unexpected_interruptions == 0
+        assert live._intake_quarantined is False
+
+    asyncio.run(scenario())
+    out = capsys.readouterr().out
+    assert "[BargeIn] ⚡ Wake-initiated interruption accepted" in out
+    assert "[BargeIn] ⛔ Ignored unexpected server interruption" not in out
+
+
+def test_wake_word_during_thinking_and_pre_tts_interrupts_with_zero_clipped_syllables(monkeypatch):
+    """'Hey Friday, stop' mid-tool / pre-TTS cancels the turn with ring tail."""
+    async def scenario():
+        live = _live()
+        engine = ExternalWakeEngine()
+        task, stream, opened = await _mic_stream(monkeypatch, live, engine)
+        live.session = object()
+        live._ready = True
+        live.audio_in_queue = asyncio.Queue()
+        live._set_phase(main.PHASE_THINKING)
+        live._arm_wake_turn_gate("tool-call")
+        await _drain()
+        while live.out_queue.qsize():
+            live.out_queue.get_nowait()
+
+        # "Friday" + same-breath command captured while the mic gate is closed.
+        breath = [_frame(0.06, seed=500 + i) for i in range(6)]
+        for frame in breath:
+            stream.callback(frame, main.CHUNK_SIZE, None, None)
+            await _drain()
+        assert _audio_messages(live) == []
+        assert len(engine.fed_frames) == 6
+
+        assert live._on_wake_detect() is True
+        await _drain()
+        assert live._current_phase() == main.PHASE_WAKE_INTERRUPTING
+        assert live._wake_turn_gated is False
+        assert live._wake_interrupt_eligible() is False  # cooldown after trigger
+
+        tail_cmd = [_frame(0.06, seed=600 + i) for i in range(4)]
+        for frame in tail_cmd:
+            stream.callback(frame, main.CHUNK_SIZE, None, None)
+            await _drain()
+
+        delivered = b"".join(_audio_messages(live))
+        expected_tail = b"".join(f.tobytes() for f in tail_cmd)
+        assert delivered.endswith(expected_tail), "first command syllables were clipped"
+        assert len(delivered) >= len(expected_tail) + int(
+            WAKE_TAIL_MIN_S * main.WAKE_RING_BYTES_PER_S)
+        assert live._current_phase() == main.PHASE_LISTENING
+        assert len(opened) == 1
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_turn_complete_disarms_turn_gate_into_post_tts_echo_guard(monkeypatch):
+    """Post-tool turn_complete reopens the mic only after the echo guard."""
+    async def scenario():
+        live = _live()
+        engine = ExternalWakeEngine()
+        task, stream, _ = await _mic_stream(monkeypatch, live, engine)
+        live._arm_wake_turn_gate("tool-response")
+        await _drain()
+        while live.out_queue.qsize():
+            live.out_queue.get_nowait()
+
+        await _run_receive(live, [_msg(sc=_content(complete=True))])
+        assert live._wake_turn_gated is False
+        assert live._post_tts_guard_until > time.monotonic()
+
+        stream.callback(_frame(0.22, seed=71), main.CHUNK_SIZE, None, None)
+        await _drain()
+        assert _audio_messages(live) == [], "post-tool chatter leaked during echo guard"
+        assert engine.fed_frames  # local wake detector remains armed
+
+        with live._barge_gate_lock:
+            live._post_tts_guard_until = 0.0
+        stream.callback(_frame(0.08, seed=72), main.CHUNK_SIZE, None, None)
+        await _drain()
+        assert len(_audio_messages(live)) == 1
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_background_tool_response_flushes_mic_queue_before_submit():
+    """Long-running tools (youtube_video, media_control) submit a clean mic queue."""
+    async def scenario():
+        live = _live()
+        live.out_queue = asyncio.Queue()
+        live._send_lock = asyncio.Lock()
+        live._ready = True
+        live._session_generation = 0
+        call = _ns(id="call-bg", name="youtube_video", args={"query": "lofi"})
+
+        async def fake_execute(fc):
+            return _ns(id=fc.id, name=fc.name, response={"result": "ok"})
+        live._execute_tool = fake_execute
+
+        sizes = []
+        session = _ReceiveSession([], on_tool_response=lambda: sizes.append(
+            len(_audio_messages(live))))
+        live.session = session
+        for i in range(3):
+            live.out_queue.put_nowait({"data": _frame(0.25, seed=80 + i).tobytes()})
+
+        await live._execute_tool_in_background(call, session, 0)
+        assert sizes == [0], "stale PCM queued at background tool submission"
+        assert len(session.tool_responses) == 1
+        assert live._wake_turn_gated is True
+        assert live._wake_gate_reason == "tool-response"
+        assert "audio_stream_end" in _control_messages(live)
+
+    asyncio.run(scenario())
