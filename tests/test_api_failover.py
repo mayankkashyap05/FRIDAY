@@ -1879,6 +1879,9 @@ def _fake_live_instance(main_module):
     live._send_lock = None
     live._ready = False
     live._background_tasks = set()
+    live._barge_lock = threading.Lock()
+    live._echo_guard = main_module._EchoGuard(live._barge_lock)
+    live._barge_preroll = deque(maxlen=main_module.BARGE_IN_PREROLL_FRAMES)
     # Interruption lifecycle fields owned by __init__; run()'s teardown
     # resets them, so the bare instance must carry them too.
     live._pending_background_tools = {}

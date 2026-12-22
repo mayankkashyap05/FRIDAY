@@ -110,7 +110,7 @@ BARGE_IN_ECHO_FACTOR = 1.5    # fallback speech/echo ratio
 BARGE_IN_ADAPT_S = 0.6        # fallback learning horizon when unreferenced
 BARGE_IN_ECHO_ALPHA = 0.25    # fallback EMA smoothing (64 ms frames)
 BARGE_IN_IMMEDIATE_RMS = 0.08 # high-SNR near-end speech passes with 0-frame lag
-BARGE_IN_PREROLL_FRAMES = 2   # 128 ms onset pre-roll restored on confirmation
+BARGE_IN_PREROLL_FRAMES = 1   # first 64 ms frame of a two-frame confirmation
 BARGE_IN_REF_ACTIVE_TTL_S = 0.85
 
 # After the provider reports `interrupted`, audio belonging to the cancelled
@@ -407,7 +407,7 @@ class _EchoGuard:
             self._has_render = True
             self._last_render_ts = now
 
-    def evaluate(self, samples_16k: "np.ndarray") -> tuple[bool, bool, float, float]:
+    def evaluate(self, samples_16k: "np.ndarray", *, tail_only: bool = False) -> tuple[bool, bool, float, float]:
         """Classify one 16 kHz normalized frame: (forward, flush_preroll, res_est, r2_best)."""
         if np is None or self._ref_ring is None:
             return False, False, 0.0, 0.0
@@ -500,9 +500,27 @@ class _EchoGuard:
                         r2_hf = max(0.0, 1.0 - float(np.mean(res_h ** 2)) / xh_e)
 
                     r2_best = max(r2_wav, r2_hf)
+                    noise_gate = max(0.009, 2.3 * noise_floor)
+                    # A sparse reflection bank can miss a strong, off-grid room
+                    # reflection. Test whether a second render delay explains
+                    # the remaining HF energy before counting it as onset.
+                    if cols_hf and 0.50 <= r2_best < 0.80:
+                        radius = 4 * max(self._OFFS_2K)
+                        lo = max(0, best_start - radius)
+                        hi = min(len(win_e), best_start + radius + 1)
+                        segment = ref_copy[lo:hi + self.MIC_LEN_8K - 1]
+                        corr = np.correlate(segment, res_h.astype(np.float32), "valid")
+                        gain_e = corr.astype(np.float64) ** 2 / np.maximum(win_e[lo:hi], 1e-12)
+                        explained = float(np.max(gain_e)) / self.MIC_LEN_8K
+                        refined = 1.0 - max(0.0, float(np.mean(res_h ** 2)) - explained) / xh_e
+                        # Preserve independent double-talk energy. A second
+                        # delay is decisive only below the existing residual floor.
+                        leftover = mic_rms * np.sqrt(1.0 - refined)
+                        predicted = mic_rms * np.sqrt(max(0.0, refined))
+                        if leftover < max(noise_gate, 0.22 * predicted):
+                            r2_best = max(r2_best, refined)
                     res_est = mic_rms * float(np.sqrt(max(0.0, 1.0 - r2_best)))
                     pred_est = mic_rms * float(np.sqrt(r2_best))
-                    noise_gate = max(0.009, 2.3 * noise_floor)
                     res_floor = max(noise_gate, 0.22 * pred_est)
                     is_echo = (r2_best >= 0.80) or (res_est < res_floor)
                     speech_like = (mic_rms >= noise_gate) and (not is_echo)
@@ -511,6 +529,10 @@ class _EchoGuard:
             self.frames_evaluated += 1
             self.last_res_est = res_est
             self.last_r2 = r2_best
+            if tail_only:
+                # Idle speech needs no onset confirmation. Only suppress a
+                # positive match to recently interrupted output.
+                return r2_best < 0.80, False, res_est, r2_best
             if not speech_like and res_est < 0.015:
                 self._noise_floor += 0.04 * (min(mic_rms, res_est) - self._noise_floor)
             if speech_like:
@@ -1914,6 +1936,7 @@ class FridayLive:
         self._echo_ref = 0.0
         self._speech_started_at = 0.0
         self._echo_guard = _EchoGuard(self._barge_lock)
+        self._interrupted_render_tail = False
         self._barge_preroll = deque(maxlen=BARGE_IN_PREROLL_FRAMES)
         self._last_barge_flush_preroll = False
         self._last_barge_log_ts = 0.0
@@ -2295,6 +2318,8 @@ class FridayLive:
 
     def set_speaking(self, value: bool):
         with self._speaking_lock:
+            if value:
+                self._interrupted_render_tail = False
             was = self._is_speaking
             self._is_speaking = value
         if value:
@@ -3078,7 +3103,11 @@ class FridayLive:
                 if not assistant_speaking:
                     self._barge_preroll.clear()
                     self._last_barge_flush_preroll = False
-                    forward = True
+                    if self._interrupted_render_tail and self._echo_guard.has_active_reference():
+                        samples = indata.astype(np.float32).reshape(-1) / 32768.0
+                        forward = self._echo_guard.evaluate(samples, tail_only=True)[0]
+                    else:
+                        forward = True
                 else:
                     # Barge-in: while FRIDAY is speaking, only frames that
                     # sound like user speech (and clearly exceed the playback
@@ -3090,6 +3119,8 @@ class FridayLive:
                             loop.call_soon_threadsafe(self._safe_put_mic, pr_data)
                         self._barge_preroll.clear()
                     elif not forward:
+                        # Two-frame confirmation can restore only its immediate
+                        # predecessor. Older rejects cannot belong to this onset.
                         try:
                             if indata is not None and getattr(indata, "size", 0) > 0:
                                 self._barge_preroll.append(indata.tobytes())
@@ -3101,7 +3132,8 @@ class FridayLive:
             else:
                 self._barge_preroll.clear()
                 self._last_barge_flush_preroll = False
-                self._echo_guard.reset_turn_gates()
+                self._interrupted_render_tail = False
+                self._echo_guard.reset_reference()
 
             # Voice reactivity: feed live mic energy to the Siri orb so the
             # ribbons respond to the user's voice in real time. Kept cheap and
@@ -3200,7 +3232,7 @@ class FridayLive:
             if forward and (now - self._last_barge_log_ts >= 1.0):
                 self._last_barge_log_ts = now
                 print(
-                    f"[BargeIn] 🎙️ Speech accepted during playback "
+                    f"[BargeIn] 🎙️ Mic gate opened during playback "
                     f"(res={res_est:.3f}, r2={r2_best:.2f}, preroll={flush_pr})"
                 )
             return forward
@@ -3209,6 +3241,7 @@ class FridayLive:
         rms = float(np.sqrt(np.mean(samples * samples)))
         if not np.isfinite(rms):
             return False
+        self._echo_guard.reset_turn_gates()
         with self._barge_lock:
             if now - self._speech_started_at < BARGE_IN_ADAPT_S:
                 if rms >= BARGE_IN_IMMEDIATE_RMS:
@@ -3253,6 +3286,7 @@ class FridayLive:
         wake state, so repeated interruptions cannot leak resources and the
         next response starts from a clean slate.
         """
+        self._interrupted_render_tail = self._echo_guard.has_active_reference()
         self._playback_epoch += 1
         self._active_response_open = False
         self._turn_already_completed = False
@@ -3703,7 +3737,7 @@ class FridayLive:
                         aborted = True
                         break
                     slice_bytes = chunk[offset:offset + PLAYBACK_SLICE_BYTES]
-                    if len(slice_bytes) >= 6:
+                    if len(slice_bytes) >= 6 and not self.ui.muted:
                         self._echo_guard.push_render_pcm(slice_bytes)
                     await asyncio.to_thread(stream.write, slice_bytes)
                     self._last_audio_write_ts = time.monotonic()
@@ -3813,6 +3847,7 @@ class FridayLive:
                     key_manager.report_api_success(lease)
                     connected_at = time.monotonic()
                     self._session_generation += 1
+                    self._interrupted_render_tail = False
                     self._echo_guard.reset_session()
                     self._barge_preroll.clear()
                     self._last_barge_flush_preroll = False

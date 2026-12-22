@@ -103,11 +103,18 @@ def test_xml_escapes_message_and_command():
     assert "&quot;" in xml
 
 
-def test_task_names_never_collide_within_a_minute():
+@pytest.fixture
+def _shared_prefix_tokens(monkeypatch):
+    # Distinct tokens with identical first two bytes expose short suffixes.
+    tokens = (f"abcd{i:028x}" for i in range(50))
+    monkeypatch.setattr(rm.secrets, "token_hex", lambda nbytes: next(tokens)[:2 * nbytes])
+
+
+def test_task_names_never_collide_within_a_minute(_shared_prefix_tokens):
     target = datetime(2026, 11, 24, 9, 0)
     names = {rm._task_name(target) for _ in range(50)}
     assert len(names) == 50
-    assert all(re.match(r"^FridayReminder_20261124_0900_[0-9a-f]{4}$", n) for n in names)
+    assert all(re.fullmatch(r"FridayReminder_20261124_0900_[0-9a-f]{32}", n) for n in names)
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +133,20 @@ def test_set_creates_files_and_cleans_xml(monkeypatch, tmp_path):
     assert logs and "FridayReminder_" in logs[0]
 
 
+def test_set_same_minute_preserves_each_reminder(monkeypatch, tmp_path, _shared_prefix_tokens):
+    calls = _fake_schtasks(monkeypatch)
+    messages = ["Standup", "Gym"]
+    for message in messages:
+        assert "Reminder set" in rm.reminder({"in_minutes": 15, "message": message})
+
+    creates = [args for args in calls if "/Create" in args]
+    names = [args[args.index("/TN") + 1] for args in creates]
+    assert len(names) == len(set(names)) == 2
+    scripts = [tmp_path / f"{name}.pyw" for name in names]
+    assert [rm._message_from_script(script) for script in scripts] == messages
+    assert list(tmp_path.glob("FridayReminder_*.xml")) == []
+
+
 def test_create_failure_removes_helper_script(monkeypatch, tmp_path):
     _fake_schtasks(monkeypatch, {"/Create": SimpleNamespace(returncode=1,
                                                             stdout="", stderr="denied")})
@@ -138,11 +159,13 @@ def _csv_row(name, when, script):
     return f'"{name}","{when}","{script}"'
 
 
-def test_list_parses_schtasks_csv(monkeypatch, tmp_path):
-    script = tmp_path / "FridayReminder_20261124_0915_abcd.pyw"
+@pytest.mark.parametrize("suffix", ["abcd", "abcd" + "0" * 28])
+def test_list_parses_schtasks_csv(monkeypatch, tmp_path, suffix):
+    name = f"FridayReminder_20261124_0915_{suffix}"
+    script = tmp_path / f"{name}.pyw"
     script.write_text('MESSAGE = "Standup now"', encoding="utf-8")
     csv = '"TaskName","Next Run Time","Arguments"\r\n' + \
-        _csv_row("FridayReminder_20261124_0915_abcd", "11/24/2026 09:15:00", script)
+        _csv_row(name, "11/24/2026 09:15:00", script)
     _fake_schtasks(monkeypatch, {"/Query": SimpleNamespace(returncode=0, stdout=csv, stderr="")})
     result = rm.reminder({"action": "list"})
     assert "Standup now" in result

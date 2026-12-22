@@ -149,7 +149,8 @@ def _recurrence(params: dict) -> str:
 
 
 def _task_name(target: datetime) -> str:
-    return f"{TASK_PREFIX}{target.strftime('%Y%m%d_%H%M')}_{secrets.token_hex(2)}"
+    # Use 128 random bits; two-byte suffixes collide even in small batches.
+    return f"{TASK_PREFIX}{target.strftime('%Y%m%d_%H%M')}_{secrets.token_hex(16)}"
 
 
 def _notification_script(message: str, project_root: str) -> str:

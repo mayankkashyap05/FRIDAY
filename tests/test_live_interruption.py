@@ -1336,3 +1336,176 @@ def test_play_audio_shutdown_aborts_clears_reference_and_always_closes_stream(mo
     asyncio.run(scenario())
 
 
+
+def _reflected_playback(seed=63, delay=207):
+    rng = np.random.default_rng(seed)
+    render = np.convolve(rng.normal(size=8192), [.2, .65, .2], "same") * .12
+    render *= .7 + .3 * np.sin(np.arange(8192) * .005)
+    frames = []
+    for i in range(4):
+        start = 4096 + 512 * i
+        direct = render[start:start + 512]
+        reflection = render[start - delay:start - delay + 512]
+        echo = np.tanh((1 + i * .08) * direct * 8) / 8 + .85 * reflection
+        frames.append(np.repeat(echo, 2).astype(np.float32))
+    return np.repeat(render, 3), frames
+
+
+@pytest.mark.parametrize("seed,delay", [(63, 207), (17, 153)])
+def test_sustained_reflection_cannot_confirm_speech(seed, delay):
+    render, frames = _reflected_playback(seed, delay)
+    guard = _live()._echo_guard
+    guard.push_render_samples_24k(render)
+    decisions = [guard.evaluate(frame)[0] for frame in frames]
+    assert decisions == [False] * len(frames)
+
+    user = _synth_voice(4096, 16000, seed=198, f0=121, rms_target=.085)
+    for playback_gain in (0, .8):
+        guard.reset_turn_gates()
+        decisions = [guard.evaluate(playback_gain * echo + voice)[0]
+                     for echo, voice in zip(frames, user.reshape(4, -1))]
+        assert any(decisions[:2]) and all(decisions[2:])
+
+    # Quiet double-talk can retain substantial render correlation on confirmation.
+    guard.reset_turn_gates()
+    quiet = _synth_voice(4096, 16000, seed=198, f0=121, rms_target=.025)
+    results = [guard.evaluate(echo + voice)
+               for echo, voice in zip(frames, quiet.reshape(4, -1))]
+    assert [forward for forward, *_ in results] == [False, True, True, True]
+    assert any(forward and r2 >= .50 for forward, _, _, r2 in results)
+
+
+def test_only_candidate_onset_reaches_provider_and_abort_tail_is_filtered(monkeypatch):
+    async def scenario():
+        live = _live()
+        mic, stream = await _mic_stream(monkeypatch, live)
+        render, frames = _reflected_playback()
+        live.set_speaking(True)
+        live._echo_guard.push_render_samples_24k(render)
+        captured = []
+
+        async def capture(*, audio):
+            captured.append(audio.data)
+
+        live.session = NS(send_realtime_input=capture)
+        live._send_lock = asyncio.Lock()
+        sender = asyncio.create_task(live._send_realtime())
+        echo = _to_i16(np.repeat(render[::3][4096:4608], 2))
+        onset = [_to_i16(_synth_voice(1024, 16000, seed=i, rms_target=.035))
+                 for i in (45, 46)]
+        try:
+            for data in (echo, *onset):
+                stream.callback(data, 1024, None, None)
+                await _drain()
+            assert captured == [frame.tobytes() for frame in onset]
+            live._accept_interruption()
+            captured.clear()
+            stream.callback(_to_i16(frames[0]), 1024, None, None)
+            stream.callback(onset[0], 1024, None, None)
+            await _drain()
+            assert captured == [onset[0].tobytes()]
+
+            # At reference expiry this very same PCM follows normal idle input.
+            clock = MagicMock(wraps=time)
+            clock.monotonic.return_value = time.monotonic() + main.BARGE_IN_REF_ACTIVE_TTL_S
+            monkeypatch.setattr(main, "time", clock)
+            tail = _to_i16(frames[0])
+            stream.callback(tail, 1024, None, None)
+            await _drain()
+            assert captured[-1] == tail.tobytes()
+        finally:
+            for task in (mic, sender):
+                task.cancel()
+            await asyncio.gather(mic, sender, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+def test_provider_activity_from_forwarded_pcm_interrupts_and_recovers(monkeypatch):
+    """Toy VAD: an audible delivered frame during output interrupts once per turn."""
+    async def scenario():
+        live = _live()
+        live.audio_in_queue = asyncio.Queue()
+        mic, stream = await _mic_stream(monkeypatch, live)
+        render, echoes = _reflected_playback()
+        reply = _to_i16(render).tobytes()
+        events = asyncio.Queue()
+        captures = []
+        writes = bytearray()
+        aborted = threading.Event()
+        at_end = threading.Event()
+        release = threading.Event()
+
+        class Output:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                aborted.clear()
+
+            def write(self, data):
+                writes.extend(data)
+                if len(writes) == len(reply):
+                    at_end.set()
+                    assert release.wait(5)
+
+            def abort(self):
+                aborted.set()
+
+            def close(self):
+                pass
+
+        class Provider:
+            listening_for_interrupt = False
+
+            async def receive(self):
+                while True:
+                    yield await events.get()
+
+            async def send_realtime_input(self, *, audio):
+                samples = np.frombuffer(audio.data, dtype="<i2").astype(float)
+                if np.sqrt(np.mean(samples ** 2)) > 32768 * .012:
+                    captures.append(audio.data)
+                    if self.listening_for_interrupt:
+                        self.listening_for_interrupt = False
+                        events.put_nowait(_msg(sc=_content(interrupted=True)))
+                        events.put_nowait(_msg(sc=_content(complete=True)))
+
+        monkeypatch.setattr(main.sd, "RawOutputStream", Output, raising=False)
+        live.session = Provider()
+        live._send_lock = asyncio.Lock()
+        live._ready = True
+        tasks = [mic, asyncio.create_task(live._play_audio()),
+                 asyncio.create_task(live._receive_audio()), asyncio.create_task(live._send_realtime())]
+        voice = _synth_voice(1024, 16000, seed=71, rms_target=.18)
+        mixed = _to_i16(echoes[0] + voice)
+        try:
+            for cycle in range(2):
+                at_end.clear()
+                release.clear()
+                writes.clear()
+                events.put_nowait(_msg(data=reply))
+                assert await asyncio.to_thread(at_end.wait, 5)
+                assert writes == reply
+                live.session.listening_for_interrupt = True
+                for echo in echoes:
+                    stream.callback(_to_i16(echo), 1024, None, None)
+                    await _drain()
+                assert live._playback_epoch == cycle
+                assert not captures
+                stream.callback(mixed, 1024, None, None)
+                await _drain(10)
+                assert live._playback_epoch == cycle + 1
+                assert captures == [mixed.tobytes()]
+                release.set()
+                assert await asyncio.to_thread(aborted.wait, 5)
+                captures.clear()
+                stream.callback(_to_i16(echoes[-1]), 1024, None, None)
+                await _drain()
+                assert not captures
+        finally:
+            release.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
