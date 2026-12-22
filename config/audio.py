@@ -57,10 +57,13 @@ WAKE_RING_MAX_SECONDS = 1.5
 #: finishes "Friday" and never clips the first syllable of the new command.
 WAKE_TAIL_KEEP_S = 0.25
 
-#: During playback the local detector uses a slightly higher confidence
-#: threshold (to reject speaker bleed / FRIDAY saying "Friday") and a minimum
-#: cooldown so a single acoustic event cannot produce back-to-back interrupts.
-WAKE_INTERRUPT_THRESHOLD_DELTA = 0.05
+#: Additional wake confidence threshold while FRIDAY is playing audio.
+#: Kept at 0.0 deliberately: live Windows testing confirmed 0.46 / 0.59
+#: detections were genuine user barge-ins against a calibrated 0.40 base
+#: threshold, so raising it would miss real interrupts. Playback-reference
+#: AEC, the external-feed mic router and the post-trigger cooldown provide
+#: the false-trigger protection instead.
+WAKE_INTERRUPT_THRESHOLD_DELTA = 0.0
 WAKE_INTERRUPT_COOLDOWN_S = 1.2
 
 #: Short windows around playback transitions. After speech ends, keep the

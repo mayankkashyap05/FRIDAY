@@ -39,6 +39,10 @@ def _live(*, muted: bool = False):
     ui._dispatch.side_effect = lambda fn, *args, **kwargs: fn(*args, **kwargs)
     live = main.FridayLive(ui)
     live._loop = live._send_lock = object()
+    # These tests exercise provider-driven `interrupted` and the legacy
+    # echo-gated barge-in contract; wake_word-mode server interruptions are
+    # intentionally ignored and are covered in test_wake_word_barge_in.py.
+    live._barge_in_mode = "open_mic"
     return live
 
 
