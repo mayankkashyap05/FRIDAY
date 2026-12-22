@@ -243,7 +243,7 @@ def test_ui_state_coercion_covers_every_literal_main_py_uses():
     literals = set(re.findall(r'set_state\("([A-Za-z_-]+)"\)', source))
     assert literals, "no set_state literals found — did main.py change?"
     assert literals <= {"LISTENING", "THINKING", "SPEAKING", "MUTED",
-                        "PROCESSING", "ONLINE"}
+                        "PROCESSING", "ONLINE", "WAKE_INTERRUPTING"}
     for literal in literals:
         assert isinstance(UiState.coerce(literal), UiState)
 

@@ -103,7 +103,7 @@ class _InputStream:
         return False
 
 
-async def _mic_stream(monkeypatch, live):
+async def _mic_stream(monkeypatch, live, *, mode: str = "wake_word"):
     captured = []
 
     class FakeSD:
@@ -115,6 +115,7 @@ async def _mic_stream(monkeypatch, live):
 
     monkeypatch.setattr(main, "sd", FakeSD)
     monkeypatch.setattr(main, "_wake_recording_active", lambda: False)
+    live._barge_in_mode = mode
     live.out_queue = asyncio.Queue(maxsize=64)
     task = asyncio.create_task(live._listen_audio())
     for _ in range(500):
@@ -123,6 +124,28 @@ async def _mic_stream(monkeypatch, live):
         await asyncio.sleep(0.001)
     assert captured, "mic stream never opened"
     return task, captured[0]
+
+
+def _controls(live) -> list[str]:
+    """Pop any queued Live API control messages (e.g. audio_stream_end)."""
+    found = []
+    pending = []
+    while True:
+        try:
+            msg = live.out_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+        if "control" in msg:
+            found.append(msg["control"])
+        else:
+            pending.append(msg)
+    for msg in pending:
+        live.out_queue.put_nowait(msg)
+    return found
+
+
+def _queued_audio(live) -> list[bytes]:
+    return [msg["data"] for msg in list(live.out_queue._queue) if "data" in msg]
 
 
 async def _drain(loop_count: int = 3):
@@ -233,11 +256,12 @@ def test_idle_mic_frames_still_forward(monkeypatch):
 
 
 def test_playback_forwards_speech_and_blocks_echo_at_callback_level(monkeypatch):
-    """End-to-end callback: echo dropped, speech delivered during playback."""
+    """End-to-end callback: echo dropped, speech delivered during playback (open_mic)."""
     async def scenario():
         live = _live()
-        task, stream = await _mic_stream(monkeypatch, live)
+        task, stream = await _mic_stream(monkeypatch, live, mode="open_mic")
         live.set_speaking(True)
+        assert _controls(live) == []
         live._speech_started_at = time.monotonic() - (main.BARGE_IN_ADAPT_S + 1.0)
         live._echo_ref = 0.05
 
@@ -986,8 +1010,9 @@ def test_listen_audio_callback_flushes_preroll_on_confirmed_barge_in(monkeypatch
     """Confirmed moderate speech flushes pre-roll onset frames ahead of current frame."""
     async def scenario():
         live = _live()
-        task, stream = await _mic_stream(monkeypatch, live)
+        task, stream = await _mic_stream(monkeypatch, live, mode="open_mic")
         live.set_speaking(True)
+        assert _controls(live) == []
         # Prime active silent playback reference so _EchoGuard handles evaluation
         live._echo_guard.push_render_pcm(b"\x00" * main.PLAYBACK_SLICE_BYTES)
 
@@ -1243,7 +1268,9 @@ def test_mute_and_listen_shutdown_clear_preroll_and_turn_gates(monkeypatch):
     async def scenario():
         live = _live()
         live.out_queue = asyncio.Queue(maxsize=64)
+        live._barge_in_mode = "open_mic"
         live.set_speaking(True)
+        assert _controls(live) == []
         live._echo_guard.push_render_pcm(_to_i16(_synth_voice(960, 24000, seed=141, f0=205.0, rms_target=0.14)).tobytes())
 
         task = asyncio.create_task(live._listen_audio())
@@ -1378,13 +1405,15 @@ def test_sustained_reflection_cannot_confirm_speech(seed, delay):
 def test_only_candidate_onset_reaches_provider_and_abort_tail_is_filtered(monkeypatch):
     async def scenario():
         live = _live()
-        mic, stream = await _mic_stream(monkeypatch, live)
+        mic, stream = await _mic_stream(monkeypatch, live, mode="open_mic")
         render, frames = _reflected_playback()
         live.set_speaking(True)
         live._echo_guard.push_render_samples_24k(render)
         captured = []
 
-        async def capture(*, audio):
+        async def capture(*, audio=None, audio_stream_end=False):
+            if audio_stream_end:
+                return
             captured.append(audio.data)
 
         live.session = NS(send_realtime_input=capture)
@@ -1425,7 +1454,7 @@ def test_provider_activity_from_forwarded_pcm_interrupts_and_recovers(monkeypatc
     async def scenario():
         live = _live()
         live.audio_in_queue = asyncio.Queue()
-        mic, stream = await _mic_stream(monkeypatch, live)
+        mic, stream = await _mic_stream(monkeypatch, live, mode="open_mic")
         render, echoes = _reflected_playback()
         reply = _to_i16(render).tobytes()
         events = asyncio.Queue()
@@ -1461,7 +1490,9 @@ def test_provider_activity_from_forwarded_pcm_interrupts_and_recovers(monkeypatc
                 while True:
                     yield await events.get()
 
-            async def send_realtime_input(self, *, audio):
+            async def send_realtime_input(self, *, audio=None, audio_stream_end=False):
+                if audio_stream_end or audio is None:
+                    return
                 samples = np.frombuffer(audio.data, dtype="<i2").astype(float)
                 if np.sqrt(np.mean(samples ** 2)) > 32768 * .012:
                     captures.append(audio.data)
